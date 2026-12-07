@@ -95,3 +95,23 @@ fn a_config_file_is_required() {
 	assert!(!out.status.success());
 	assert!(String::from_utf8_lossy(&out.stderr).contains("error loading config file"));
 }
+
+#[test]
+fn start_without_an_identity_key_refuses_and_writes_nothing() {
+	let dir = std::env::temp_dir().join(format!("snot-nokey-{}", rand::random::<u32>()));
+	std::fs::create_dir_all(&dir).unwrap();
+	let config = dir.join("cosignerd.toml");
+	let toml = format!(
+		"data_dir = {:?}\ndomain = \"nokey.example\"\ndatabase_url = \"postgres://unused\"\n",
+		dir,
+	);
+	std::fs::write(&config, toml).unwrap();
+
+	let out = cosignerd(&config, "start").output().unwrap();
+	assert!(!out.status.success());
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(stderr.contains("not found") && stderr.contains("create"), "{}", stderr);
+	assert!(!dir.join("identity.key").exists(), "no key is made up");
+
+	std::fs::remove_dir_all(&dir).unwrap();
+}

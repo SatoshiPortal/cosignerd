@@ -35,26 +35,20 @@ enum Command {
 	Start,
 }
 
-fn load_or_create_identity(path: &Path) -> anyhow::Result<Keypair> {
-	if path.exists() {
-		// Whoever reads this file can attest any output key in this cosigner's name. It is
-		// written 0600; if it is wider now, someone changed it or copied it carelessly.
-		let mode = std::fs::metadata(path).context("reading identity key")?.permissions().mode();
-		if mode & 0o077 != 0 {
-			bail!(
-				"identity key {} has mode {:03o} and can be read by others; chmod 600 it",
-				path.display(),
-				mode & 0o777,
-			);
-		}
-		let hex = std::fs::read_to_string(path).context("reading identity key")?;
-		let bytes = <[u8; 32]>::from_hex(hex.trim())
-			.context("identity key is not 32 bytes of hex")?;
-		return Keypair::from_secret_bytes(bytes).context("invalid identity key");
+fn load_identity(path: &Path) -> anyhow::Result<Keypair> {
+	// Whoever reads this file can attest any output key in this cosigner's name. create writes
+	// it 0600; if it is wider now, someone changed it or copied it carelessly.
+	let mode = std::fs::metadata(path).context("reading identity key")?.permissions().mode();
+	if mode & 0o077 != 0 {
+		bail!(
+			"identity key {} has mode {:03o} and can be read by others; chmod 600 it",
+			path.display(),
+			mode & 0o777,
+		);
 	}
-	let kp = write_identity(path, rand::random())?;
-	tracing::info!("generated new identity key at {}", path.display());
-	Ok(kp)
+	let hex = std::fs::read_to_string(path).context("reading identity key")?;
+	let bytes = <[u8; 32]>::from_hex(hex.trim()).context("identity key is not 32 bytes of hex")?;
+	Keypair::from_secret_bytes(bytes).context("invalid identity key")
 }
 
 async fn create(cfg: Config) -> anyhow::Result<()> {
@@ -102,7 +96,12 @@ fn write_identity(path: &Path, bytes: [u8; 32]) -> anyhow::Result<Keypair> {
 
 async fn start(cfg: Config) -> anyhow::Result<()> {
 	let key_path = cfg.data_dir.join(IDENTITY_KEY_FILE);
-	let identity = load_or_create_identity(&key_path)?;
+	// Only create makes a key. A new key is a new cosigner: the registry and every client
+	// trusting the old one would not know it, so a missing file is an error here.
+	if !key_path.exists() {
+		bail!("identity key {} not found; run `cosignerd create` first", key_path.display());
+	}
+	let identity = load_identity(&key_path)?;
 	let store = Store::connect(
 		&cfg.database_url, identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
 	).await?;
