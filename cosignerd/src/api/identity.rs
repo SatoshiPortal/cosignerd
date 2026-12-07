@@ -9,6 +9,10 @@ use crate::store::Store;
 
 use super::Json;
 
+fn info_of(store: &Store) -> Info {
+	Info { domain: store.domain.clone(), cosigner_pubkey: store.identity_pubkey() }
+}
+
 // `create` writes the same body to `<data_dir>/.well-known/snot`, for serving it as a static file.
 #[utoipa::path(
 	get,
@@ -22,7 +26,7 @@ use super::Json;
 	responses((status = 200, description = "Same body as `/api/v1/info`.", body = Info)),
 )]
 pub(super) async fn well_known(State(store): State<Arc<Store>>) -> Json<Info> {
-	Json(Info { domain: store.domain.clone(), cosigner_pubkey: store.identity_pubkey() })
+	Json(info_of(&store))
 }
 
 #[utoipa::path(
@@ -33,7 +37,7 @@ pub(super) async fn well_known(State(store): State<Arc<Store>>) -> Json<Info> {
 	responses((status = 200, description = "OK", body = Info)),
 )]
 pub(super) async fn info(State(store): State<Arc<Store>>) -> Json<Info> {
-	Json(Info { domain: store.domain.clone(), cosigner_pubkey: store.identity_pubkey() })
+	Json(info_of(&store))
 }
 
 #[utoipa::path(

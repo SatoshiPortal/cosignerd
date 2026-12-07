@@ -9,7 +9,9 @@ use std::time::Duration;
 use figment::providers::{Env, Format, Serialized, Toml};
 use figment::Figment;
 use serde::{Deserialize, Serialize};
+use snot_protocol::secp::PublicKey;
 
+use crate::auth::Coordinators;
 use crate::store::Limits;
 
 pub const ENV_PREFIX: &str = "COSIGNERD_";
@@ -30,11 +32,17 @@ pub struct Config {
 	pub max_nonces: usize,
 	/// Largest cosign request body read; bigger ones get 413.
 	pub max_cosign_body_bytes: usize,
+	/// Coordinators allowed to open sessions and cosign, by public key. Empty serves any key.
+	pub coordinators: Vec<PublicKey>,
+	/// Most a coordinator's signed timestamp may differ from this cosigner's clock.
+	#[serde(with = "duration")]
+	pub max_coordinator_clock_delta: Duration,
 }
 
 impl Default for Config {
 	fn default() -> Self {
 		let limits = Limits::default();
+		let coordinators = Coordinators::default();
 		Config {
 			data_dir: PathBuf::new(),
 			listen: "127.0.0.1:3540".parse().unwrap(),
@@ -44,6 +52,8 @@ impl Default for Config {
 			max_sessions: limits.max_sessions,
 			max_nonces: limits.max_nonces,
 			max_cosign_body_bytes: limits.max_cosign_body_bytes,
+			coordinators: coordinators.allowed,
+			max_coordinator_clock_delta: coordinators.max_clock_delta,
 		}
 	}
 }
@@ -55,6 +65,13 @@ impl Config {
 			max_sessions: self.max_sessions,
 			max_nonces: self.max_nonces,
 			max_cosign_body_bytes: self.max_cosign_body_bytes,
+		}
+	}
+
+	pub fn coordinators(&self) -> Coordinators {
+		Coordinators {
+			allowed: self.coordinators.clone(),
+			max_clock_delta: self.max_coordinator_clock_delta,
 		}
 	}
 }
@@ -121,9 +138,11 @@ mod test {
 	#[test]
 	fn a_key_this_version_does_not_know_is_refused() {
 		figment::Jail::expect_with(|jail| {
-			let e = with(jail, "max_session = 5").unwrap_err();
-			assert!(e.to_string().contains("max_session"), "{}", e);
-			assert_eq!(with(jail, "max_sessions = 5")?.max_sessions, 5);
+			// One letter short of the key that closes the cosigner to strangers.
+			let key = "02bbaeff9dc50394a21886a2cf2018fce2e3a215032ba4f0ff9bb7b37c52614605";
+			let e = with(jail, &format!("coordinator = [{:?}]", key)).unwrap_err();
+			assert!(e.to_string().contains("coordinator"), "{}", e);
+			assert_eq!(with(jail, &format!("coordinators = [{:?}]", key))?.coordinators.len(), 1);
 
 			jail.set_env("COSIGNERD_MAX_SESION", "5");
 			let e = load(Path::new("c.toml")).unwrap_err();
@@ -145,6 +164,9 @@ mod test {
 					session_ttl = "10s"
 					max_sessions = 5
 					max_nonces = 4096
+					coordinators = [
+						"02bbaeff9dc50394a21886a2cf2018fce2e3a215032ba4f0ff9bb7b37c52614605",
+					]
 				"#,
 			)?;
 			jail.set_env("COSIGNERD_LISTEN", "0.0.0.0:2000");
@@ -157,6 +179,14 @@ mod test {
 			assert_eq!(c.max_sessions, 5, "file beats default");
 			assert_eq!(c.max_nonces, 4096);
 			assert_eq!(c.max_cosign_body_bytes, 1_000_000);
+			assert_eq!(
+				c.coordinators().allowed,
+				vec![
+					"02bbaeff9dc50394a21886a2cf2018fce2e3a215032ba4f0ff9bb7b37c52614605"
+						.parse().unwrap(),
+				],
+			);
+			assert_eq!(c.max_coordinator_clock_delta, Duration::from_secs(60), "default survives");
 			assert_eq!(c.data_dir, PathBuf::from("/var/lib/cosignerd"));
 			Ok(())
 		});
@@ -200,6 +230,7 @@ mod test {
 			}
 			assert!(with(jail, "max_sessions = -1").is_err());
 			assert!(with(jail, "session_ttl = \"soon\"").is_err());
+			assert!(with(jail, "coordinators = [\"02\"]").is_err(), "not a public key");
 			Ok(())
 		});
 	}

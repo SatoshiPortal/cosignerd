@@ -1,5 +1,6 @@
 pub mod attestation;
 pub mod challenge;
+pub mod coordinator;
 pub mod crypto;
 pub mod domain;
 #[cfg(feature = "utoipa")]

@@ -12,3 +12,9 @@ database_url = "postgres://snot:secret@localhost/snot_cosigner"
 #max_nonces = 21845
 # Largest cosign request body read, 64 MiB.
 #max_cosign_body_bytes = 67108864
+
+# Only these coordinator keys may open sessions and cosign; empty serves any key. A
+# coordinator signs its requests either way, and a session signs only for the key that opened it.
+#coordinators = ["02bbaeff9dc50394a21886a2cf2018fce2e3a215032ba4f0ff9bb7b37c52614605"]
+# How far a coordinator's signed timestamp may be from this clock.
+#max_coordinator_clock_delta = "60s"

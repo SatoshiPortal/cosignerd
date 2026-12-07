@@ -1,7 +1,10 @@
 use std::sync::Arc;
+use std::time::SystemTime;
 
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{FromRequest, Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 
 use snot_protocol::protocol::{
 	CosignRequest, CosignResponse, CreateSession, ErrorResponse, SessionCreated, SessionStatus,
@@ -18,6 +21,7 @@ use super::error::Error;
 	post,
 	path = "/api/v1/session",
 	tag = "session",
+	security(("coordinator" = [])),
 	summary = "Start a new cosigning session",
 	description = "The cosigner returns `session_pubkey`, a fresh ephemeral key, and `nb_nonces` \
 		MuSig2 public nonces.\n\n\
@@ -25,7 +29,9 @@ use super::error::Error;
 		session: `sigs[i]` of the cosign request signs with nonce `i`, and a request with more \
 		sigs than nonces is refused. Fewer is fine, the rest go unused. An empty body means one \
 		nonce. The most nonces a session may ask for is the operator's `max_nonces` (default \
-		21845).",
+		21845).\n\n\
+		The session belongs to the coordinator key that signed this request. Only that key can \
+		cosign with it.",
 	request_body = CreateSession,
 	responses(
 		(status = 200, description = "The ephemeral public key that names the session, and its \
@@ -39,8 +45,14 @@ use super::error::Error;
 )]
 pub(super) async fn create_session(
 	State(store): State<Arc<Store>>,
-	body: axum::body::Bytes,
+	headers: HeaderMap,
+	body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<SessionCreated>, Error> {
+	let body = body?;
+	let coordinators = store.coordinators();
+	let header = coordinators.read_header(&headers, SystemTime::now())?;
+	let owner =
+		coordinators.authenticate(&header, &store.domain, "POST", "/api/v1/session", &body)?;
 	let nb_nonces = if body.iter().all(u8::is_ascii_whitespace) {
 		1
 	} else {
@@ -48,19 +60,21 @@ pub(super) async fn create_session(
 			.map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?
 			.nb_nonces
 	};
-	Ok(Json(store.create_session(nb_nonces)?))
+	Ok(Json(store.create_session(nb_nonces, owner)?))
 }
 
 fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {
 	s.parse().map_err(|_| Error(StatusCode::BAD_REQUEST, "invalid pubkey".into()))
 }
 
-/// The session is checked before the body is read, so a request no session can answer costs
-/// its headers and not up to `max_cosign_body_bytes`.
+/// Who the header names and whether that coordinator opened the session are checked before the
+/// body is read, so a request that can't succeed costs its headers and not up to
+/// `max_cosign_body_bytes`. The signature covers the body and is checked after.
 #[utoipa::path(
 	post,
 	path = "/api/v1/session/{session_pubkey}/cosign",
 	tag = "session",
+	security(("coordinator" = [])),
 	summary = "Produce the partial signatures, delete the key and attest",
 	description = "Only taproot key-spend is supported. Every `sigs` entry names an input of one \
 		of the `transactions`, its prevouts, and the complete MuSig2 signer set for it. The \
@@ -85,9 +99,11 @@ fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {
 		taproot output key signed under. The same request returns the same answer again for as \
 		long as the session lives, so a caller on a flaky network can keep asking. Any other \
 		request gives 409; after the session expired, 404.\n\n\
-		The session is looked up before the body is read, so 404 and 409 come back without \
-		reading it. A body above the operator's `max_cosign_body_bytes` (default 64 MiB) gives \
-		413.",
+		The header and the session are checked before the body is read: a missing or malformed \
+		header or a time too far off gives 401, a session that does not exist or that the \
+		coordinator named in the header did not open gives 404, one that ended gives 409. The \
+		signature covers the body, so a bad one gives 401 once it is read. A body above the \
+		operator's `max_cosign_body_bytes` (default 64 MiB) gives 413.",
 	params(("session_pubkey" = snot_protocol::openapi::PublicKey, Path,
 		description = "The session's ephemeral public key, from `SessionCreated`.")),
 	request_body = CosignRequest,
@@ -96,7 +112,8 @@ fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {
 		(status = 400, description = "Malformed transaction, prevout or sighash spec, an outpoint \
 			spent twice, a signer set without the session's key, or more sigs than the session \
 			has nonces.", body = ErrorResponse),
-		(status = 404, description = "No such session, or it expired.", body = ErrorResponse),
+		(status = 404, description = "No such session, it expired, or another coordinator opened \
+			it.", body = ErrorResponse),
 		(status = 409, description = "The session has ended: it was aborted, or `session_ttl` \
 			passed before this request could be signed.", body = ErrorResponse),
 		(status = 413, description = "The body is above the cosigner's `max_cosign_body_bytes`.",
@@ -109,9 +126,16 @@ pub(super) async fn cosign(
 	request: Request,
 ) -> Result<Json<CosignResponse>, Error> {
 	let pk = parse_pubkey(&session_pubkey)?;
-	store.check_cosign(&pk)?;
-	let Json(req) = Json::<CosignRequest>::from_request(request, &store).await?;
-	let (partial_sigs, attestations) = store.cosign(&pk, &req).await?;
+	// Before the body only the header can be read, not verified. Naming the coordinator that
+	// opened the session is what it takes to have the body read.
+	let header = store.coordinators().read_header(request.headers(), SystemTime::now())?;
+	store.check_cosign(&pk, &header.coordinator_pubkey)?;
+	let body = Bytes::from_request(request, &store).await?;
+	let path = format!("/api/v1/session/{}/cosign", session_pubkey);
+	let caller = store.coordinators().authenticate(&header, &store.domain, "POST", &path, &body)?;
+	let req: CosignRequest = serde_json::from_slice(&body)
+		.map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?;
+	let (partial_sigs, attestations) = store.cosign(&pk, &caller, &req).await?;
 	Ok(Json(CosignResponse { partial_sigs, attestations }))
 }
 

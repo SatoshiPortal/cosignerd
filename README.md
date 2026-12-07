@@ -82,6 +82,16 @@ Sessions expire after `session_ttl` (default 60 seconds) and at most
 request body is at most `max_cosign_body_bytes` (default 64 MiB). All are in
 the config file.
 
+A coordinator signs every request that opens or uses a session, with a key of
+its own, in a `snot-coordinator` header; the OpenAPI spec describes the
+signature. A session belongs to the key that opened it: no other key can
+cosign with it. The session key is not secret, every signer of the aggregate
+sees it, so it is the coordinator's signature that keeps a session to the one
+who opened it.
+
+By default any key may open sessions. `coordinators`, a list of public keys,
+limits that to those keys. The list is never published.
+
 ## Example usage
 
 ### A time-locked vault

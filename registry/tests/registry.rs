@@ -6,6 +6,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use reqwest::StatusCode;
 
+use snot_cosignerd::auth::Coordinators;
 use snot_cosignerd::store::{Limits, Store};
 use snot_protocol::secp::Keypair;
 use snot_registry::api::{router, Registry};
@@ -73,6 +74,7 @@ async fn store(pg: &TempPg, seed: u8, domain: &str) -> Arc<Store> {
 			id,
 			domain.into(),
 			Limits { max_sessions: 100, ..Limits::default() },
+			Coordinators::default(),
 		)
 		.await
 		.unwrap(),

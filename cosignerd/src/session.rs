@@ -87,20 +87,27 @@ pub struct Session {
 	state: State,
 	pub created_at: Instant,
 	pub persisted: bool,
+	/// The coordinator that opened the session, the only one that may cosign with it.
+	pub owner: PublicKey,
 }
 
 impl Session {
-	/// A fresh ephemeral key with `nb_nonces` MuSig2 nonces. Each nonce signs at most one
-	/// sighash; a cosign request may use any subset.
-	pub fn new(nb_nonces: usize, max_nonces: usize) -> Result<Session, SessionError> {
+	/// A fresh ephemeral key with `nb_nonces` MuSig2 nonces, for the coordinator `owner`. Each
+	/// nonce signs at most one sighash; a cosign request may use any subset.
+	pub fn new(
+		nb_nonces: usize,
+		max_nonces: usize,
+		owner: PublicKey,
+	) -> Result<Session, SessionError> {
 		let key = Keypair::from_secret_bytes(rand::random()).expect("random bytes are a valid key");
-		Session::from_keypair(key, nb_nonces, max_nonces)
+		Session::from_keypair(key, nb_nonces, max_nonces, owner)
 	}
 
 	pub fn from_keypair(
 		key: Keypair,
 		nb_nonces: usize,
 		max_nonces: usize,
+		owner: PublicKey,
 	) -> Result<Session, SessionError> {
 		if nb_nonces == 0 || nb_nonces > max_nonces {
 			return Err(SessionError::NonceCount { got: nb_nonces, max: max_nonces });
@@ -119,6 +126,7 @@ impl Session {
 			state: State::Created { key, secnonces, pubnonces },
 			created_at: Instant::now(),
 			persisted: false,
+			owner,
 		})
 	}
 
@@ -289,6 +297,10 @@ mod test {
 		Keypair::from_secret_bytes([4u8; 32]).unwrap()
 	}
 
+	fn owner() -> PublicKey {
+		Keypair::from_secret_bytes([4u8; 32]).unwrap().public_key()
+	}
+
 	fn identity() -> Keypair {
 		Keypair::from_secret_bytes([3u8; 32]).unwrap()
 	}
@@ -341,7 +353,7 @@ mod test {
 
 	#[test]
 	fn happy_path_signs_once_and_attests() {
-		let mut s = Session::new(3, 1024).unwrap();
+		let mut s = Session::new(3, 1024, owner()).unwrap();
 		assert_eq!(s.nonces().unwrap().len(), 3);
 		let req = request(&s, [0, 1]);
 		let other_req = request(&s, [0, 1]);
@@ -380,7 +392,7 @@ mod test {
 	/// would have been signed differently.
 	#[test]
 	fn the_digest_changes_with_every_part_of_a_request() {
-		let s = Session::new(2, 1024).unwrap();
+		let s = Session::new(2, 1024, owner()).unwrap();
 		let req = request(&s, [0, 1]);
 		let digest = RequestDigest::of(&req);
 		assert_eq!(RequestDigest::of(&req.clone()), digest);
@@ -410,14 +422,20 @@ mod test {
 
 	#[test]
 	fn nonce_count_is_bounded() {
-		assert!(matches!(Session::new(0, 5), Err(SessionError::NonceCount { got: 0, max: 5 })));
-		assert!(matches!(Session::new(6, 5), Err(SessionError::NonceCount { got: 6, max: 5 })));
-		assert!(Session::new(5, 5).is_ok());
+		assert!(matches!(
+			Session::new(0, 5, owner()),
+			Err(SessionError::NonceCount { got: 0, max: 5 })
+		));
+		assert!(matches!(
+			Session::new(6, 5, owner()),
+			Err(SessionError::NonceCount { got: 6, max: 5 })
+		));
+		assert!(Session::new(5, 5, owner()).is_ok());
 	}
 
 	#[test]
 	fn malformed_cosign_is_rejected_without_state_change() {
-		let mut s = Session::new(2, 1024).unwrap();
+		let mut s = Session::new(2, 1024, owner()).unwrap();
 		let req = request(&s, [0, 1]);
 
 		let mut missing = req.clone();
@@ -434,7 +452,7 @@ mod test {
 
 	#[test]
 	fn more_sigs_than_nonces_is_refused() {
-		let mut s = Session::new(1, 1024).unwrap();
+		let mut s = Session::new(1, 1024, owner()).unwrap();
 		let req = request(&s, [0, 0]);
 		assert!(matches!(s.cosign(&req, &identity()), Err(SessionError::InvalidCosign(_))));
 		assert_eq!(s.state_name(), StateName::Created);
@@ -442,7 +460,7 @@ mod test {
 
 	#[test]
 	fn a_prefix_of_the_nonces_is_enough() {
-		let mut s = Session::new(5, 1024).unwrap();
+		let mut s = Session::new(5, 1024, owner()).unwrap();
 		let mut req = request(&s, [0, 1]);
 		req.sigs.truncate(1);
 		assert_eq!(s.cosign(&req, &identity()).unwrap().len(), 1);
@@ -450,7 +468,7 @@ mod test {
 
 	#[test]
 	fn abort_deletes_the_key_and_attests_nothing() {
-		let mut s = Session::new(1, 1024).unwrap();
+		let mut s = Session::new(1, 1024, owner()).unwrap();
 		let req = request(&s, [0, 0]);
 		assert!(s.abort());
 		assert_eq!(s.state_name(), StateName::Aborted);
@@ -462,7 +480,7 @@ mod test {
 
 	#[test]
 	fn abort_after_signing_changes_nothing() {
-		let mut s = Session::new(2, 1024).unwrap();
+		let mut s = Session::new(2, 1024, owner()).unwrap();
 		let req = request(&s, [0, 1]);
 		s.cosign(&req, &identity()).unwrap();
 		assert!(!s.abort());
@@ -473,7 +491,7 @@ mod test {
 	#[test]
 	fn only_a_session_with_nothing_left_to_give_is_evictable() {
 		let ttl = Duration::from_secs(60);
-		let mut s = Session::new(2, 1024).unwrap();
+		let mut s = Session::new(2, 1024, owner()).unwrap();
 		let (young, old) = (s.created_at + ttl / 2, s.created_at + ttl);
 
 		assert!(!s.evictable(old, ttl), "an open session is aborted first, it holds a key");
@@ -484,13 +502,13 @@ mod test {
 		assert!(!s.evictable(young, ttl), "still replays its answer");
 		assert!(s.evictable(old, ttl));
 
-		let mut aborted = Session::new(1, 1024).unwrap();
+		let mut aborted = Session::new(1, 1024, owner()).unwrap();
 		aborted.abort();
 		assert!(!aborted.evictable(aborted.created_at + ttl / 2, ttl));
 		assert!(aborted.evictable(aborted.created_at + ttl, ttl));
 
 		// What a panic while signing leaves behind. It must not hold its slot forever.
-		let mut poisoned = Session::new(1, 1024).unwrap();
+		let mut poisoned = Session::new(1, 1024, owner()).unwrap();
 		poisoned.state = State::Poisoned;
 		assert!(!poisoned.abort(), "nothing left to abort");
 		assert_eq!(poisoned.state_name(), StateName::Poisoned);
@@ -500,7 +518,7 @@ mod test {
 
 	#[test]
 	fn rejects_data_that_spends_one_outpoint_twice() {
-		let mut s = Session::new(2, 1024).unwrap();
+		let mut s = Session::new(2, 1024, owner()).unwrap();
 		let mut bad = request(&s, [0, 1]);
 		bad.transactions[0].input[1].previous_output = bad.transactions[0].input[0].previous_output;
 		let r = s.cosign(&bad, &identity());

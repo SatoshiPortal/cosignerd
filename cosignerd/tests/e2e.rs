@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
@@ -9,8 +9,10 @@ use bitcoin::{
 	Amount, OutPoint, ScriptBuf, Sequence, TapSighashType, Transaction, TxIn, TxOut, Txid, Witness,
 };
 
+use snot_cosignerd::auth::Coordinators;
 use snot_cosignerd::session::SessionError;
 use snot_cosignerd::store::{Limits, Store, StoreError};
+use snot_protocol::coordinator::{CoordinatorSignature, HEADER};
 use snot_protocol::crypto::Hex32;
 use snot_protocol::protocol::StateName;
 use snot_protocol::secp::musig::{
@@ -21,15 +23,25 @@ use snot_protocol::sighash::{apply_tweak, CosignRequest, SigSpec, SighashType, T
 
 use snot_testing::TempPg;
 
-/// Each test gets its own postgres; the TempPg must outlive the store.
-async fn store() -> (TempPg, Arc<Store>) {
-	store_with(Limits { max_sessions: 3, ..Limits::default() }).await
+/// The coordinator these tests open their sessions as. Every session has one.
+fn coordinator_key() -> Keypair {
+	Keypair::from_secret_bytes([5u8; 32]).unwrap()
 }
 
-async fn store_with(limits: Limits) -> (TempPg, Arc<Store>) {
+fn owner() -> PublicKey {
+	coordinator_key().public_key()
+}
+
+/// Each test gets its own postgres; the TempPg must outlive the store.
+async fn store() -> (TempPg, Arc<Store>) {
+	store_with(Limits { max_sessions: 3, ..Limits::default() }, Coordinators::default()).await
+}
+
+async fn store_with(limits: Limits, coordinators: Coordinators) -> (TempPg, Arc<Store>) {
 	let pg = TempPg::start();
 	let id = Keypair::from_secret_bytes([42u8; 32]).unwrap();
-	let store = Store::connect(&pg.url, id, "test.example".into(), limits).await.unwrap();
+	let store = Store::connect(&pg.url, id, "test.example".into(), limits, coordinators)
+		.await.unwrap();
 	(pg, Arc::new(store))
 }
 
@@ -42,7 +54,7 @@ async fn two_party_keyspend_round_trip() {
 	let (_pg, store) = store().await;
 	let other = Keypair::from_secret_bytes([9u8; 32]).unwrap();
 
-	let created = store.create_session(1).unwrap();
+	let created = store.create_session(1, owner()).unwrap();
 	let eph = created.session_pubkey;
 	let their_nonce = created.nonces[0];
 	let pubkeys: Vec<PublicKey> = vec![other.public_key(), eph];
@@ -100,14 +112,14 @@ async fn two_party_keyspend_round_trip() {
 	bad.sigs[0].pubkeys[1] = other.public_key();
 	assert!(
 		matches!(
-			store.cosign(&eph, &bad).await,
+			store.cosign(&eph, &owner(), &bad).await,
 			Err(StoreError::Session(SessionError::InvalidCosign(_)))
 		),
 		"a signer set without our key is refused"
 	);
 	assert_eq!(store.status(&eph).await.unwrap().state, StateName::Created);
 
-	let (partials, att) = store.cosign(&eph, &req).await.unwrap();
+	let (partials, att) = store.cosign(&eph, &owner(), &req).await.unwrap();
 	assert_eq!(partials.len(), 1);
 	let same = |p: &[snot_protocol::secp::musig::PartialSignature]| {
 		p[0].serialize() == partials[0].serialize()
@@ -129,7 +141,7 @@ async fn two_party_keyspend_round_trip() {
 
 	// Ten cosigns answer the same partial signature for as long as the session lives.
 	for _ in 0..10 {
-		let (again, att_again) = store.cosign(&eph, &req).await.unwrap();
+		let (again, att_again) = store.cosign(&eph, &owner(), &req).await.unwrap();
 		assert!(same(&again), "replay from memory");
 		assert_eq!(att_again, att);
 	}
@@ -137,7 +149,7 @@ async fn two_party_keyspend_round_trip() {
 	other_req.sigs[0].agg_nonce = AggregatedNonce::new(&[&my_pub]);
 	assert!(
 		matches!(
-			store.cosign(&eph, &other_req).await,
+			store.cosign(&eph, &owner(), &other_req).await,
 			Err(StoreError::Session(SessionError::Finished))
 		),
 		"only the answered request replays"
@@ -145,7 +157,7 @@ async fn two_party_keyspend_round_trip() {
 	store.expire(Instant::now() + Duration::from_secs(120)).await;
 	assert_eq!(store.session_count(), 0);
 	assert!(
-		matches!(store.cosign(&eph, &req).await, Err(StoreError::NotFound)),
+		matches!(store.cosign(&eph, &owner(), &req).await, Err(StoreError::NotFound)),
 		"signatures leave with the session"
 	);
 	let after = store.status(&eph).await.unwrap();
@@ -202,24 +214,24 @@ fn keyspend(
 async fn nonce_count_is_checked_before_the_session_limit() {
 	let (_pg, store) = store().await;
 	assert!(matches!(
-		store.create_session(0),
+		store.create_session(0, owner()),
 		Err(StoreError::Session(SessionError::NonceCount { got: 0, .. }))
 	));
-	assert_eq!(store.create_session(7).unwrap().nonces.len(), 7);
+	assert_eq!(store.create_session(7, owner()).unwrap().nonces.len(), 7);
 	assert_eq!(store.session_count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abandoned_session_is_aborted_and_forgotten() {
 	let (_pg, store) = store().await;
-	let eph = store.create_session(1).unwrap().session_pubkey;
+	let eph = store.create_session(1, owner()).unwrap().session_pubkey;
 	assert_eq!(store.expire(Instant::now() + Duration::from_secs(120)).await, 1);
 	assert_eq!(store.session_count(), 0,
 		"an aborted session has nothing to persist and is evicted",
 	);
 	assert!(matches!(store.status(&eph).await, Err(StoreError::NotFound)));
 	let empty = CosignRequest { transactions: vec![], sigs: vec![] };
-	assert!(store.cosign(&eph, &empty).await.is_err());
+	assert!(store.cosign(&eph, &owner(), &empty).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -238,17 +250,27 @@ mod http {
 	use http_body_util::BodyExt;
 	use tower::ServiceExt;
 
+	fn signed(key: &Keypair, method: &str, path: &str, body: &str) -> Option<CoordinatorSignature> {
+		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+		Some(CoordinatorSignature::sign(key, now, "test.example", method, path, body.as_bytes()))
+	}
+
+	/// A request as the tests' coordinator makes it, signed. What asks for no signature takes
+	/// no notice of it.
 	async fn call(
 		app: &axum::Router,
 		method: &str,
 		uri: &str,
 		body: Option<serde_json::Value>,
 	) -> (StatusCode, serde_json::Value) {
+		let body = body.map(|b| b.to_string()).unwrap_or_default();
+		let signature = signed(&coordinator_key(), method, uri, &body).unwrap();
 		let req = Request::builder()
 			.method(method)
 			.uri(uri)
 			.header("content-type", "application/json")
-			.body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty))
+			.header(HEADER, signature.to_string())
+			.body(Body::from(body))
 			.unwrap();
 		let resp = app.clone().oneshot(req).await.unwrap();
 		let status = resp.status();
@@ -280,6 +302,20 @@ mod http {
 			"/api/v1/session/{session_pubkey}/cosign",
 		] {
 			assert!(spec["paths"].get(route).is_some(), "{} missing from the spec", route);
+		}
+		// The spec asks for the header where the cosigner does, with no way around it.
+		let header = serde_json::json!([{ "coordinator": [] }]);
+		for (route, method, asks) in [
+			("/api/v1/session", "post", true),
+			("/api/v1/session/{session_pubkey}/cosign", "post", true),
+			("/api/v1/session/{session_pubkey}", "get", false),
+			("/api/v1/challenge", "post", false),
+			("/api/v1/info", "get", false),
+		] {
+			let operation = &spec["paths"][route][method];
+			let security = operation.get("security");
+			assert_eq!(security, asks.then_some(&header), "{} {}", method, route);
+			assert_eq!(operation["responses"].get("401").is_some(), asks, "{} {}", method, route);
 		}
 		for uri in [
 			"/swagger-ui",
@@ -344,10 +380,40 @@ mod http {
 		assert!(st["attestations"].is_null());
 	}
 
+	/// Only a cosign request is large. Everything else is read up to a few kilobytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn small_requests_have_a_small_body_limit() {
+		let (_pg, store) = store().await;
+		let app = snot_cosignerd::api::router(store.clone());
+		let padding = " ".repeat(5000);
+
+		let padded = format!("{{\"nb_nonces\": 1}}{}", padding);
+		let (s, err) = post_signed(&app, "/api/v1/session", &padded, None).await;
+		assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+		assert!(err["message"].is_string(), "the API's error body: {}", err);
+		assert_eq!(store.session_count(), 0);
+
+		let padded = format!("{{\"challenge\": \"{}\"}}{}", "11".repeat(32), padding);
+		let (s, err) = post_signed(&app, "/api/v1/challenge", &padded, None).await;
+		assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+		assert!(err["message"].is_string(), "the API's error body: {}", err);
+
+		// A cosign request of the same size is read: its limit is the configured one.
+		let (_, created) = call(&app, "POST", "/api/v1/session", None).await;
+		let created: snot_protocol::protocol::SessionCreated =
+			serde_json::from_value(created).unwrap();
+		let cosign = format!("/api/v1/session/{}/cosign", created.session_pubkey);
+		let req = keyspend(created.session_pubkey, &created.nonces[0]);
+		let padded = format!("{}{}", serde_json::to_string(&req).unwrap(), padding);
+		let signature = signed(&coordinator_key(), "POST", &cosign, &padded);
+		let (s, answer) = post_signed(&app, &cosign, &padded, signature).await;
+		assert_eq!(s, StatusCode::OK, "{}", answer);
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn configured_limits() {
 		let limits = Limits { max_nonces: 2, max_cosign_body_bytes: 1024, ..Limits::default() };
-		let (_pg, store) = store_with(limits).await;
+		let (_pg, store) = store_with(limits, Coordinators::default()).await;
 		let app = snot_cosignerd::api::router(store.clone());
 
 		let (s, err) =
@@ -372,19 +438,219 @@ mod http {
 		assert_eq!(s, StatusCode::OK);
 		assert_eq!(st["state"], "created", "a refused body leaves the session open");
 	}
+
+	async fn post_signed(
+		app: &axum::Router,
+		uri: &str,
+		body: &str,
+		auth: Option<CoordinatorSignature>,
+	) -> (StatusCode, serde_json::Value) {
+		let mut req = Request::builder().method("POST").uri(uri)
+			.header("content-type", "application/json");
+		if let Some(a) = auth {
+			req = req.header(HEADER, a.to_string());
+		}
+		let req = req.body(Body::from(body.to_owned())).unwrap();
+		let resp = app.clone().oneshot(req).await.unwrap();
+		let status = resp.status();
+		let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+		(status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn only_listed_coordinators() {
+		let coordinator = Keypair::from_secret_bytes([5u8; 32]).unwrap();
+		let stranger = Keypair::from_secret_bytes([6u8; 32]).unwrap();
+		let second = Keypair::from_secret_bytes([7u8; 32]).unwrap();
+		let listed = Coordinators {
+			allowed: vec![coordinator.public_key(), second.public_key()],
+			..Coordinators::default()
+		};
+		let (_pg, store) = store_with(Limits::default(), listed).await;
+		let app = snot_cosignerd::api::router(store.clone());
+		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+		let sign = |key: &Keypair, path: &str, body: &str| {
+			Some(CoordinatorSignature::sign(
+				key, now, "test.example", "POST", path, body.as_bytes(),
+			))
+		};
+
+		let (_, info) = call(&app, "GET", "/api/v1/info", None).await;
+		assert!(info.get("coordinators").is_none(), "the list is not published: {}", info);
+
+		let open = "/api/v1/session";
+		let body = r#"{"nb_nonces": 1}"#;
+		let (s, err) = post_signed(&app, open, body, None).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED);
+		assert_eq!(err["message"], "missing snot-coordinator header");
+		let (s, err) = post_signed(&app, open, body, sign(&stranger, open, body)).await;
+		assert_eq!(s, StatusCode::FORBIDDEN);
+		assert!(err["message"].as_str().unwrap().contains("not allowed"), "{}", err);
+		let other_body = sign(&coordinator, open, r#"{"nb_nonces": 9}"#);
+		let (s, _) = post_signed(&app, open, body, other_body).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED, "the signature commits to the body");
+		let (s, created) = post_signed(&app, open, body, sign(&coordinator, open, body)).await;
+		assert_eq!(s, StatusCode::OK);
+		let pk = created["session_pubkey"].as_str().unwrap().to_owned();
+
+		let unknown = format!("/api/v1/session/{}/cosign", store.identity_pubkey());
+		let (s, _) = post_signed(&app, &unknown, "{}", None).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED, "the coordinator is checked before the session");
+		let cosign = format!("/api/v1/session/{}/cosign", pk);
+		let empty = r#"{"transactions": [], "sigs": []}"#;
+		let (s, _) = post_signed(&app, &cosign, empty, sign(&coordinator, open, empty)).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED, "the signature commits to the path");
+		let right_path = sign(&coordinator, &cosign, empty);
+		let (s, err) = post_signed(&app, &cosign, empty, right_path).await;
+		assert_eq!(s, StatusCode::BAD_REQUEST, "past the coordinator check: {}", err);
+		assert_eq!(err["message"], "invalid data: no sigs requested");
+
+		// The list is private: naming a key without being able to sign for it gets the same
+		// answer whether the key is listed or not.
+		let forged = |named: &Keypair| {
+			let by_stranger = CoordinatorSignature::sign(
+				&stranger, now, "test.example", "GET", "/somewhere/else", b"",
+			);
+			Some(CoordinatorSignature { coordinator_pubkey: named.public_key(), ..by_stranger })
+		};
+		let for_listed = post_signed(&app, open, body, forged(&coordinator)).await;
+		let for_stranger = post_signed(&app, open, body, forged(&stranger)).await;
+		assert_eq!(for_listed.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(for_listed, for_stranger);
+	}
+
+	/// A cosigner without a list serves any key, and nobody without one. The key is who a
+	/// session belongs to, so there is no session to open, or to sign with, without it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_open_cosigner_serves_any_key_and_nobody_without_one() {
+		let (_pg, store) = store().await;
+		let app = snot_cosignerd::api::router(store.clone());
+		let owner = Keypair::from_secret_bytes([8u8; 32]).unwrap();
+		let other = Keypair::from_secret_bytes([7u8; 32]).unwrap();
+		let open = "/api/v1/session";
+
+		// No header, or one that is not right, opens nothing and is told nothing.
+		let (s, err) = post_signed(&app, open, "", None).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED);
+		assert_eq!(err["message"], "missing snot-coordinator header");
+		let (s, _) =
+			post_signed(&app, open, "", signed(&owner, "POST", open, "another body")).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED);
+		let (s, _) = post_signed(&app, open, "", signed(&owner, "GET", open, "")).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED, "a signature for another request");
+		assert_eq!(store.session_count(), 0);
+
+		// Any key that signs is served. Neither of these is on a list; there is none.
+		let (s, _) = post_signed(&app, open, "", signed(&other, "POST", open, "")).await;
+		assert_eq!(s, StatusCode::OK);
+		let (s, created) = post_signed(&app, open, "", signed(&owner, "POST", open, "")).await;
+		assert_eq!(s, StatusCode::OK);
+		let created: snot_protocol::protocol::SessionCreated =
+			serde_json::from_value(created).unwrap();
+		let pk = created.session_pubkey;
+		let cosign = format!("/api/v1/session/{}/cosign", pk);
+		let body = serde_json::to_string(&keyspend(pk, &created.nonces[0])).unwrap();
+
+		// The session signs for the key that opened it and for nobody else.
+		let (s, _) = post_signed(&app, &cosign, &body, None).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED, "by whoever learned the session key");
+		let (s, _) =
+			post_signed(&app, &cosign, &body, signed(&other, "POST", &cosign, &body)).await;
+		assert_eq!(s, StatusCode::NOT_FOUND, "signed, but by someone else");
+		assert_eq!(store.status(&pk).await.unwrap().state, StateName::Created, "nothing signed");
+		let (s, _) =
+			post_signed(&app, &cosign, &body, signed(&owner, "POST", &cosign, &body)).await;
+		assert_eq!(s, StatusCode::OK);
+
+		// What is public stays public: the state of a session, the identity, a challenge.
+		let unsigned = Request::builder()
+			.uri(format!("/api/v1/session/{}", pk))
+			.body(Body::empty())
+			.unwrap();
+		assert_eq!(app.clone().oneshot(unsigned).await.unwrap().status(), StatusCode::OK);
+		assert_eq!(call(&app, "GET", "/api/v1/info", None).await.0, StatusCode::OK);
+		let challenge = format!("{{\"challenge\": \"{}\"}}", "11".repeat(32));
+		let (s, _) = post_signed(&app, "/api/v1/challenge", &challenge, None).await;
+		assert_eq!(s, StatusCode::OK);
+	}
+
+	/// A session key is no secret: every signer of the aggregate sees it. Knowing it must not
+	/// be enough to use up the one signature of someone else's session.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_session_signs_only_for_the_coordinator_that_opened_it() {
+		let owner = Keypair::from_secret_bytes([5u8; 32]).unwrap();
+		let other = Keypair::from_secret_bytes([7u8; 32]).unwrap();
+		let listed = Coordinators {
+			allowed: vec![owner.public_key(), other.public_key()],
+			..Coordinators::default()
+		};
+		let (_pg, store) = store_with(Limits::default(), listed).await;
+		let app = snot_cosignerd::api::router(store.clone());
+		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+		let sign = |key: &Keypair, path: &str, body: &str| {
+			Some(CoordinatorSignature::sign(
+				key, now, "test.example", "POST", path, body.as_bytes(),
+			))
+		};
+
+		let open = "/api/v1/session";
+		let (s, created) = post_signed(&app, open, "", sign(&owner, open, "")).await;
+		assert_eq!(s, StatusCode::OK);
+		let created: snot_protocol::protocol::SessionCreated =
+			serde_json::from_value(created).unwrap();
+		let pk = created.session_pubkey;
+		let cosign = format!("/api/v1/session/{}/cosign", pk);
+		let theirs = serde_json::to_string(&keyspend(pk, &created.nonces[0])).unwrap();
+		let ours = serde_json::to_string(&keyspend(pk, &created.nonces[0])).unwrap();
+
+		// Another listed coordinator, signing its own request correctly, is told the same as
+		// for a session that does not exist, and before its body is read.
+		let (s, err) = post_signed(&app, &cosign, &theirs, sign(&other, &cosign, &theirs)).await;
+		assert_eq!(s, StatusCode::NOT_FOUND);
+		let nowhere = format!("/api/v1/session/{}/cosign", store.identity_pubkey());
+		let missing = post_signed(&app, &nowhere, &theirs, sign(&other, &nowhere, &theirs)).await;
+		assert_eq!((s, err), missing, "not told apart from a session that is not there");
+		let huge = "x".repeat(Limits::default().max_cosign_body_bytes + 1);
+		let (s, _) = post_signed(&app, &cosign, &huge, sign(&other, &cosign, "")).await;
+		assert_eq!(s, StatusCode::NOT_FOUND, "refused on the header, not 413 on the body");
+
+		// Naming the owner without its signature gets the body read, and no further.
+		let forged = sign(&other, &cosign, &theirs)
+			.map(|s| CoordinatorSignature { coordinator_pubkey: owner.public_key(), ..s });
+		let (s, _) = post_signed(&app, &cosign, &theirs, forged).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+		// Below the API the rule is the same.
+		let req: CosignRequest = serde_json::from_str(&theirs).unwrap();
+		assert!(matches!(
+			store.cosign(&pk, &other.public_key(), &req).await,
+			Err(StoreError::NotFound)
+		));
+		assert_eq!(store.status(&pk).await.unwrap().state, StateName::Created, "nothing signed");
+
+		let (s, answer) = post_signed(&app, &cosign, &ours, sign(&owner, &cosign, &ours)).await;
+		assert_eq!(s, StatusCode::OK, "{}", answer);
+		assert_eq!(answer["partial_sigs"].as_array().unwrap().len(), 1);
+
+		// Nor does the other coordinator get the answer by asking again with the same request.
+		let (s, _) = post_signed(&app, &cosign, &ours, sign(&other, &cosign, &ours)).await;
+		assert_eq!(s, StatusCode::NOT_FOUND);
+		let (s, again) = post_signed(&app, &cosign, &ours, sign(&owner, &cosign, &ours)).await;
+		assert_eq!((s, again), (StatusCode::OK, answer));
+	}
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn session_limit() {
 	let (_pg, store) = store().await;
-	let pk = store.create_session(1).unwrap().session_pubkey;
-	store.create_session(1).unwrap();
-	store.create_session(1).unwrap();
-	assert!(matches!(store.create_session(1), Err(StoreError::Full)));
+	let pk = store.create_session(1, owner()).unwrap().session_pubkey;
+	store.create_session(1, owner()).unwrap();
+	store.create_session(1, owner()).unwrap();
+	assert!(matches!(store.create_session(1, owner()), Err(StoreError::Full)));
 	store.expire(Instant::now() + Duration::from_secs(120)).await;
 	assert_eq!(store.session_count(), 0, "expired sessions are aborted and evicted");
 	assert!(matches!(store.status(&pk).await, Err(StoreError::NotFound)));
-	store.create_session(1).unwrap();
+	store.create_session(1, owner()).unwrap();
 }
 
 /// The sweeper runs every ten seconds. A session does not sign in the time between its ttl
@@ -393,30 +659,30 @@ async fn session_limit() {
 async fn a_session_past_its_ttl_does_not_sign() {
 	let ttl = Duration::from_millis(400);
 	let limits = Limits { session_ttl: ttl, ..Limits::default() };
-	let (_pg, store) = store_with(limits).await;
-	let late = store.create_session(1).unwrap();
-	let asked = store.create_session(1).unwrap();
-	let in_time = store.create_session(1).unwrap();
+	let (_pg, store) = store_with(limits, Coordinators::default()).await;
+	let late = store.create_session(1, owner()).unwrap();
+	let asked = store.create_session(1, owner()).unwrap();
+	let in_time = store.create_session(1, owner()).unwrap();
 	let request = keyspend(in_time.session_pubkey, &in_time.nonces[0]);
-	let (sigs, _) = store.cosign(&in_time.session_pubkey, &request).await.unwrap();
+	let (sigs, _) = store.cosign(&in_time.session_pubkey, &owner(), &request).await.unwrap();
 
 	tokio::time::sleep(ttl + Duration::from_millis(100)).await;
 	// No sweeper in this test: all three sessions are still in memory.
 	assert_eq!(store.session_count(), 3);
 
 	let refused = store
-		.cosign(&late.session_pubkey, &keyspend(late.session_pubkey, &late.nonces[0]))
+		.cosign(&late.session_pubkey, &owner(), &keyspend(late.session_pubkey, &late.nonces[0]))
 		.await;
 	assert!(matches!(refused, Err(StoreError::Session(SessionError::Finished))));
 	assert_eq!(store.status(&late.session_pubkey).await.unwrap().state, StateName::Aborted);
 
 	// The check a handler makes before it reads a body says the same, and deletes the key.
-	let refused = store.check_cosign(&asked.session_pubkey);
+	let refused = store.check_cosign(&asked.session_pubkey, &owner());
 	assert!(matches!(refused, Err(StoreError::Session(SessionError::Finished))));
 	assert_eq!(store.status(&asked.session_pubkey).await.unwrap().state, StateName::Aborted);
 
 	// A session that signed in time has no key left to protect and still answers.
-	let (again, _) = store.cosign(&in_time.session_pubkey, &request).await.unwrap();
+	let (again, _) = store.cosign(&in_time.session_pubkey, &owner(), &request).await.unwrap();
 	assert_eq!(again, sigs);
 }
 
@@ -424,8 +690,8 @@ async fn a_session_past_its_ttl_does_not_sign() {
 async fn expire_respects_the_ttl_and_the_state() {
 	let (_pg, store) = store().await;
 	let ttl = store.limits().session_ttl;
-	let young = store.create_session(1).unwrap().session_pubkey;
-	let old = store.create_session(1).unwrap().session_pubkey;
+	let young = store.create_session(1, owner()).unwrap().session_pubkey;
+	let old = store.create_session(1, owner()).unwrap().session_pubkey;
 	let t0 = Instant::now();
 
 	// Nothing is old enough yet: no session aborted, none evicted.

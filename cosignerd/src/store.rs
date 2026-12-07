@@ -8,6 +8,7 @@ use snot_protocol::protocol::{CosignRequest, SessionCreated, SessionStatus, Stat
 use snot_protocol::secp::musig::PartialSignature;
 use snot_protocol::secp::{Keypair, PublicKey};
 
+use crate::auth::Coordinators;
 use crate::db::{Db, DbError};
 use crate::session::{Session, SessionError};
 
@@ -51,6 +52,19 @@ impl Default for Limits {
 /// How long storing the attestations of one session may take before it is left to the sweeper.
 const PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The session, if it is there and `caller` opened it. Someone else's session is answered like
+/// one that does not exist: session keys are not secret, every signer of the aggregate sees
+/// them, so knowing one must not be enough to spend its one signature or to learn who opened it.
+fn owned<S: std::borrow::Borrow<Session>>(
+	session: Option<S>,
+	caller: &PublicKey,
+) -> Result<S, StoreError> {
+	match session {
+		Some(s) if s.borrow().owner == *caller => Ok(s),
+		_ => Err(StoreError::NotFound),
+	}
+}
+
 /// Sessions and keys live in memory behind one mutex that is never held across an await.
 /// Attestations go to postgres; a signed session stays in memory until that write succeeded and
 /// its lifetime is over, so the exact cosign request can be replayed meanwhile.
@@ -60,6 +74,7 @@ pub struct Store {
 	identity: Keypair,
 	pub domain: String,
 	limits: Limits,
+	coordinators: Coordinators,
 }
 
 impl Store {
@@ -68,6 +83,7 @@ impl Store {
 		identity: Keypair,
 		domain: String,
 		limits: Limits,
+		coordinators: Coordinators,
 	) -> Result<Store, StoreError> {
 		let db = Db::connect(database_url).await?;
 		Ok(Store {
@@ -76,6 +92,7 @@ impl Store {
 			identity,
 			domain,
 			limits,
+			coordinators,
 		})
 	}
 
@@ -87,12 +104,22 @@ impl Store {
 		&self.limits
 	}
 
+	pub fn coordinators(&self) -> &Coordinators {
+		&self.coordinators
+	}
+
 	pub fn challenge(&self, challenge: Hex32) -> ChallengeResponse {
 		ChallengeResponse::sign(&self.identity, &self.domain, challenge)
 	}
 
-	pub fn create_session(&self, nb_nonces: usize) -> Result<SessionCreated, StoreError> {
-		let s = Session::new(nb_nonces, self.limits.max_nonces)?;
+	/// `owner` is the coordinator that asked, as authenticated. Only the owner can cosign with
+	/// the session.
+	pub fn create_session(
+		&self,
+		nb_nonces: usize,
+		owner: PublicKey,
+	) -> Result<SessionCreated, StoreError> {
+		let s = Session::new(nb_nonces, self.limits.max_nonces, owner)?;
 		let mut map = self.sessions.lock();
 		if map.len() >= self.limits.max_sessions {
 			return Err(StoreError::Full);
@@ -103,11 +130,19 @@ impl Store {
 		Ok(created)
 	}
 
-	/// Whether a cosign for `pk` can succeed, cheap enough to ask before its body is read: the
-	/// session is in memory and either still holds its key or can replay its answer.
-	pub fn check_cosign(&self, pk: &PublicKey) -> Result<(), StoreError> {
+	/// Whether a cosign for `pk` by `caller` can succeed, cheap enough to ask before its body is
+	/// read: the session is in memory, `caller` opened it, and it either still holds its key or
+	/// can replay its answer.
+	///
+	/// `caller` is who the request says it is from; nothing is verified before the body. That
+	/// is enough to turn away everyone who does not name the owner.
+	pub fn check_cosign(
+		&self,
+		pk: &PublicKey,
+		caller: &PublicKey,
+	) -> Result<(), StoreError> {
 		let mut map = self.sessions.lock();
-		let s = map.get_mut(pk).ok_or(StoreError::NotFound)?;
+		let s = owned(map.get_mut(pk), caller)?;
 		self.abort_if_expired(s);
 		match s.state_name() {
 			StateName::Created | StateName::Signed => Ok(()),
@@ -116,15 +151,17 @@ impl Store {
 		}
 	}
 
-	/// Partial signatures and the attestations over the output keys signed under.
+	/// Partial signatures and the attestations over the output keys signed under. `caller` is
+	/// the authenticated coordinator; a session only signs for the one that opened it.
 	pub async fn cosign(
 		&self,
 		pk: &PublicKey,
+		caller: &PublicKey,
 		req: &CosignRequest,
 	) -> Result<(Vec<PartialSignature>, Vec<SnotOutputKeyAttestation>), StoreError> {
 		let (sigs, att, fresh) = {
 			let mut map = self.sessions.lock();
-			let s = map.get_mut(pk).ok_or(StoreError::NotFound)?;
+			let s = owned(map.get_mut(pk), caller)?;
 			self.abort_if_expired(s);
 			let was_done = s.key_deleted();
 			let sigs = s.cosign(req, &self.identity)?;

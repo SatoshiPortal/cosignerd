@@ -11,6 +11,7 @@ use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 use snot_cosignerd::config::{self, Config};
 use snot_cosignerd::store::Store;
+use snot_protocol::protocol::Info;
 use snot_protocol::secp::Keypair;
 
 const IDENTITY_KEY_FILE: &str = "identity.key";
@@ -68,16 +69,15 @@ async fn create(cfg: Config) -> anyhow::Result<()> {
 	let secret = rand::random();
 	let identity = Keypair::from_secret_bytes(secret).context("invalid secret key")?;
 	let store = Store::connect(
-		&cfg.database_url, identity, cfg.domain.clone(), cfg.limits(),
+		&cfg.database_url, identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
 	).await.context("connecting to the database")?;
 	write_identity(&key_path, secret)?;
 
 	let well_known_dir = cfg.data_dir.join(".well-known");
 	std::fs::create_dir_all(&well_known_dir)?;
 	let well_known = well_known_dir.join("snot");
-	let body = serde_json::to_string_pretty(
-		&serde_json::json!({ "domain": cfg.domain, "cosigner_pubkey": store.identity_pubkey() }),
-	)?;
+	let info = Info { domain: cfg.domain.clone(), cosigner_pubkey: store.identity_pubkey() };
+	let body = serde_json::to_string_pretty(&info)?;
 	std::fs::write(&well_known, format!("{}\n", body))
 		.with_context(|| format!("writing {}", well_known.display()))?;
 
@@ -104,10 +104,17 @@ async fn start(cfg: Config) -> anyhow::Result<()> {
 	let key_path = cfg.data_dir.join(IDENTITY_KEY_FILE);
 	let identity = load_or_create_identity(&key_path)?;
 	let store = Store::connect(
-		&cfg.database_url, identity, cfg.domain.clone(), cfg.limits(),
+		&cfg.database_url, identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
 	).await?;
 	let store = Arc::new(store);
 	tracing::info!("identity pubkey {}", store.identity_pubkey());
+	match cfg.coordinators.as_slice() {
+		[] => tracing::info!("open to any coordinator key"),
+		list => tracing::info!(
+			"coordinators allowed: {:?}",
+			list.iter().map(|c| c.to_string()).collect::<Vec<_>>()
+		),
+	}
 
 	let sweeper = tokio::spawn({
 		let store = store.clone();

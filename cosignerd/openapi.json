@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SNOT cosigner",
-    "description": "Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.\n\nTwo calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.\n\nTagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.",
+    "description": "Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.\n\nTwo calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.\n\nBoth calls carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.\n\nA session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.\n\nA cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.\n\nTagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.",
     "contact": {
       "name": "Team Second",
       "email": "hello@second.tech"
@@ -115,7 +115,7 @@
           "session"
         ],
         "summary": "Start a new cosigning session",
-        "description": "The cosigner returns `session_pubkey`, a fresh ephemeral key, and `nb_nonces` MuSig2 public nonces.\n\nThe caller supplies `nb_nonces` and must make sure it has enough nonces for its session: `sigs[i]` of the cosign request signs with nonce `i`, and a request with more sigs than nonces is refused. Fewer is fine, the rest go unused. An empty body means one nonce. The most nonces a session may ask for is the operator's `max_nonces` (default 21845).",
+        "description": "The cosigner returns `session_pubkey`, a fresh ephemeral key, and `nb_nonces` MuSig2 public nonces.\n\nThe caller supplies `nb_nonces` and must make sure it has enough nonces for its session: `sigs[i]` of the cosign request signs with nonce `i`, and a request with more sigs than nonces is refused. Fewer is fine, the rest go unused. An empty body means one nonce. The most nonces a session may ask for is the operator's `max_nonces` (default 21845).\n\nThe session belongs to the coordinator key that signed this request. Only that key can cosign with it.",
         "operationId": "create_session",
         "requestBody": {
           "content": {
@@ -148,6 +148,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/CoordinatorAuth"
+          },
+          "403": {
+            "$ref": "#/components/responses/CoordinatorNotAllowed"
+          },
           "413": {
             "description": "The body is above 4096 bytes.",
             "content": {
@@ -168,7 +174,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "coordinator": []
+          }
+        ]
       }
     },
     "/api/v1/session/{session_pubkey}": {
@@ -229,7 +240,7 @@
           "session"
         ],
         "summary": "Produce the partial signatures, delete the key and attest",
-        "description": "Only taproot key-spend is supported. Every `sigs` entry names an input of one of the `transactions`, its prevouts, and the complete MuSig2 signer set for it. The cosigner computes the sighash and refuses a request in which one outpoint is spent by two signatures.\n\nMuSig2 partial signing needs the aggregate key and the aggregate nonce. Both depend on every participant and the cosigner only knows itself, so each entry carries `pubkeys`, the complete list of keys in the aggregate in aggregation order, and `agg_nonce`, the sum of every signer's public nonce as the nonce aggregator of BIP327 computes it. The cosigner does not sort. If the caller sorts keys before aggregating, it sends them sorted.\n\nThe session returned `nonces` at creation. `sigs[i]` signs with `nonces[i]`. For every `i` in `0..sigs.len()` the cosigner requires:\n\n1. `sigs.len() <= nonces.len()`; unused nonces at the tail are never signed with\n2. exactly one `j` with `sigs[i].pubkeys[j] == session_pubkey`\n\nand then signs sighash `i` with secret nonce `i` against `sigs[i].agg_nonce`. Any rule broken gives 400.\n\nThe cosigner does not verify the other signers' keys or the aggregate nonce. A wrong foreign key, or an aggregate that leaves out nonce `i`, yields a partial signature that will not aggregate into a valid signature, so nothing can be spent with it.\n\nAfter this call the ephemeral secret is gone and the session is `signed`. The response carries the partial signatures, in the order of `sigs`, and one attestation per distinct taproot output key signed under. The same request returns the same answer again for as long as the session lives, so a caller on a flaky network can keep asking. Any other request gives 409; after the session expired, 404.\n\nThe session is looked up before the body is read, so 404 and 409 come back without reading it. A body above the operator's `max_cosign_body_bytes` (default 64 MiB) gives 413.",
+        "description": "Only taproot key-spend is supported. Every `sigs` entry names an input of one of the `transactions`, its prevouts, and the complete MuSig2 signer set for it. The cosigner computes the sighash and refuses a request in which one outpoint is spent by two signatures.\n\nMuSig2 partial signing needs the aggregate key and the aggregate nonce. Both depend on every participant and the cosigner only knows itself, so each entry carries `pubkeys`, the complete list of keys in the aggregate in aggregation order, and `agg_nonce`, the sum of every signer's public nonce as the nonce aggregator of BIP327 computes it. The cosigner does not sort. If the caller sorts keys before aggregating, it sends them sorted.\n\nThe session returned `nonces` at creation. `sigs[i]` signs with `nonces[i]`. For every `i` in `0..sigs.len()` the cosigner requires:\n\n1. `sigs.len() <= nonces.len()`; unused nonces at the tail are never signed with\n2. exactly one `j` with `sigs[i].pubkeys[j] == session_pubkey`\n\nand then signs sighash `i` with secret nonce `i` against `sigs[i].agg_nonce`. Any rule broken gives 400.\n\nThe cosigner does not verify the other signers' keys or the aggregate nonce. A wrong foreign key, or an aggregate that leaves out nonce `i`, yields a partial signature that will not aggregate into a valid signature, so nothing can be spent with it.\n\nAfter this call the ephemeral secret is gone and the session is `signed`. The response carries the partial signatures, in the order of `sigs`, and one attestation per distinct taproot output key signed under. The same request returns the same answer again for as long as the session lives, so a caller on a flaky network can keep asking. Any other request gives 409; after the session expired, 404.\n\nThe header and the session are checked before the body is read: a missing or malformed header or a time too far off gives 401, a session that does not exist or that the coordinator named in the header did not open gives 404, one that ended gives 409. The signature covers the body, so a bad one gives 401 once it is read. A body above the operator's `max_cosign_body_bytes` (default 64 MiB) gives 413.",
         "operationId": "cosign",
         "parameters": [
           {
@@ -273,8 +284,14 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/CoordinatorAuth"
+          },
+          "403": {
+            "$ref": "#/components/responses/CoordinatorNotAllowed"
+          },
           "404": {
-            "description": "No such session, or it expired.",
+            "description": "No such session, it expired, or another coordinator opened it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -303,7 +320,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "coordinator": []
+          }
+        ]
       }
     }
   },
@@ -636,6 +658,36 @@
             "minimum": 0
           }
         }
+      }
+    },
+    "responses": {
+      "CoordinatorAuth": {
+        "description": "The `snot-coordinator` header is missing, malformed, too far from the cosigner's clock, or does not match the request.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "CoordinatorNotAllowed": {
+        "description": "The `snot-coordinator` header is signed by a key this cosigner does not serve.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "coordinator": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "snot-coordinator",
+        "description": "`<coordinator_pubkey>:<timestamp>:<signature>`, a signature over the request by the coordinator's key; see the description at the top."
       }
     }
   },

@@ -1,10 +1,11 @@
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use snot_protocol::protocol::ErrorResponse;
 use snot_protocol::sighash::DataError;
 
+use crate::auth::AuthError;
 use crate::session::SessionError;
 use crate::store::StoreError;
 
@@ -36,6 +37,27 @@ impl From<StoreError> for Error {
 impl From<DataError> for Error {
 	fn from(e: DataError) -> Self {
 		Error(StatusCode::BAD_REQUEST, e.to_string())
+	}
+}
+
+impl From<AuthError> for Error {
+	fn from(e: AuthError) -> Self {
+		let status = match e {
+			AuthError::NotAllowed(_) => StatusCode::FORBIDDEN,
+			_ => StatusCode::UNAUTHORIZED,
+		};
+		Error(status, e.to_string())
+	}
+}
+
+impl From<BytesRejection> for Error {
+	fn from(e: BytesRejection) -> Self {
+		let status = if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+			StatusCode::PAYLOAD_TOO_LARGE
+		} else {
+			StatusCode::BAD_REQUEST
+		};
+		Error(status, e.body_text())
 	}
 }
 

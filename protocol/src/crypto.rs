@@ -45,7 +45,12 @@ pub fn tagged_engine(tag: &str) -> sha256::HashEngine {
 	e
 }
 
+/// Length-prefixed, so adjacent strings can't run into each other.
+pub fn input_str(e: &mut sha256::HashEngine, s: &str) {
+	e.input(&(s.len() as u64).to_le_bytes());
+	e.input(s.as_bytes());
+}
+
 pub fn input_domain(e: &mut sha256::HashEngine, domain: &str) {
-	e.input(&(domain.len() as u64).to_le_bytes());
-	e.input(domain.as_bytes());
+	input_str(e, domain);
 }
