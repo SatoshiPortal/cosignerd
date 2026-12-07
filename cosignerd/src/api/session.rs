@@ -83,7 +83,15 @@ pub(super) async fn create_session(
 			.map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?
 			.map_or(1, |c| c.nb_nonces)
 	};
-	Ok(Json(store.create_session(nb_nonces, owner)?))
+	// A nonce takes 40 microseconds to make, so the most a session may ask for by default take
+	// most of a second, and this thread serves every other request meanwhile.
+	let created = tokio::task::spawn_blocking(move || store.create_session(nb_nonces, owner))
+		.await
+		.map_err(|e| {
+			tracing::error!("opening a session did not finish: {}", e);
+			Error(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+		})??;
+	Ok(Json(created))
 }
 
 fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {

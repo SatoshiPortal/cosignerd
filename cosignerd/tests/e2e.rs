@@ -512,6 +512,30 @@ mod http {
 		assert_eq!(err, serde_json::json!({"message": "invalid pubkey"}));
 	}
 
+	/// Making nonces takes time, most of a second for the 21845 a session may ask for by
+	/// default, too long for a thread that serves every other request. On a runtime with one
+	/// thread, another request is answered while they are made.
+	#[tokio::test]
+	async fn opening_a_session_holds_up_nobody_else() {
+		use futures_util::future::{Either, select};
+
+		let (_pg, store) = store().await;
+		let app = snot_cosignerd::api::router(store.clone());
+		let many = serde_json::json!({"nb_nonces": 1024});
+		let open = std::pin::pin!(call(&app, "POST", "/api/v1/session", Some(many)));
+		let info = std::pin::pin!(call(&app, "GET", "/api/v1/info", None));
+		// `open` is polled first. Made in place, its nonces are done before `info` gets a turn.
+		match select(open, info).await {
+			Either::Left(_) => panic!("the nonces were made on the thread that serves requests"),
+			Either::Right(((s, _), open)) => {
+				assert_eq!(s, StatusCode::OK);
+				let (s, created) = open.await;
+				assert_eq!(s, StatusCode::OK);
+				assert_eq!(created["nonces"].as_array().unwrap().len(), 1024);
+			},
+		}
+	}
+
 	/// The whole ceremony over HTTP, as a coordinator runs it.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn cosign_signs_replays_and_attests() {
