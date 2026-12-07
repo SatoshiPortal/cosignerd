@@ -54,6 +54,55 @@ Domain names are there to make sybil attacks expensive. In a sybil attack one
 party runs many cosigners and ends up being the whole set, so "one honest
 cosigner" means nothing.
 
+## Protocol
+
+A coordinator, for example an Ark server signing a round, runs one session
+with every cosigner it uses:
+
+1. `GET /api/v1/limits` tells it whether a session of the size it needs fits.
+2. `POST /api/v1/session` with the number of signatures it needs gives a
+   fresh ephemeral key, the session key, and one MuSig2 public nonce per
+   signature.
+3. The coordinator puts the session key into every MuSig2 aggregate the
+   cosigner is to sign for, builds the transactions and aggregates every
+   signer's nonce.
+4. `POST /api/v1/session/{session_pubkey}/cosign` with the transactions and
+   one entry per signature: the input, its prevouts, the keys of the
+   aggregate in aggregation order, the taproot tweak and the aggregate nonce.
+   The cosigner checks that every input spends the output of that aggregate
+   and that no outpoint is spent twice, signs, deletes the key and answers
+   with the partial signatures and one attestation per output key.
+5. A coordinator that gives up on a session ends it with
+   `DELETE /api/v1/session/{session_pubkey}`.
+
+An attestation is the cosigner's identity key signing a taproot output key.
+It says that one of the keys aggregated into it was a session key of that
+cosigner, that the session key signed only what the session was asked to,
+and that it is deleted. Someone relying on an output checks that the
+attestation's signature verifies, that its `taproot_output_key` is the key
+of that output, and that its `cosigner_pubkey` belongs to a cosigner they
+trust, for example by its domain in the registry.
+`POST /api/v1/attestation/verify` on the registry does the first and looks
+up the last.
+
+## Security model
+
+- One honest cosigner is enough. An output key aggregates the session key of
+  every cosigner, so once one of them is deleted nothing but what was
+  presigned can spend through its key path, whatever the others keep.
+  Session keys and nonces only ever live in memory.
+- A session signs once. Nonce `i` signs signature `i`, and only the identical
+  request gets an answer again. A wrong aggregate nonce only yields a
+  signature that does not verify.
+- A coordinator can't use another's session. A session key is seen by every
+  signer of the aggregate, so it proves nothing; every request carries the
+  coordinator's signature, and a session belongs to the key that opened it.
+- The registry is discovery only. It never takes part in signing, and an
+  attestation is checked against the cosigner's own identity key.
+- Cosigners are known by their domain. One honest cosigner is only worth
+  something if the cosigners belong to different parties, and a participant
+  judges that by who runs their domains.
+
 ## Running a cosigner
 
 A cosigner needs a domain, TLS in front of it and a PostgreSQL database. The
