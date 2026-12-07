@@ -12,7 +12,7 @@ use snot_protocol::secp::{Keypair, PublicKey};
 
 use crate::auth::Coordinators;
 use crate::db::{Db, DbError};
-use crate::session::{PreparedCosign, RequestDigest, Session, SessionError};
+use crate::session::{PreparedCosign, RequestDigest, Session, SessionError, Signing, Start};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -93,12 +93,75 @@ fn owned<S: std::borrow::Borrow<Session>>(
 	}
 }
 
+/// How far [Store::start_cosign] got with a request.
+pub enum Started<'a> {
+	/// The session signed this request before. Its answer again.
+	Answered(Cosigned),
+	/// The session gave its key to this request, which signs with [PendingCosign::sign].
+	Signing(PendingCosign<'a>),
+}
+
+/// A cosign request that was checked and has its session's key, with the signatures still to
+/// make. No lock is held: the key is here and nowhere else, and the session is marked as
+/// signing until this has signed or is dropped.
+pub struct PendingCosign<'a> {
+	signing: Signing,
+	guard: SigningGuard<'a>,
+}
+
+impl PendingCosign<'_> {
+	/// Makes the signatures, deletes the key and gives the session its answer.
+	pub fn sign(self) -> Result<Cosigned, StoreError> {
+		let PendingCosign { signing, guard } = self;
+		let (store, pk) = (guard.store, guard.session);
+		let signed = signing.sign(&store.identity);
+		let cosigned = Cosigned {
+			partial_sigs: signed.partial_sigs.clone(),
+			attestations: signed.attestations.clone(),
+			fresh: true,
+		};
+		let kept = match store.sessions.lock().get_mut(&pk) {
+			Some(s) => s.finish_signing(signed),
+			None => Err(SessionError::Poisoned),
+		};
+		drop(guard);
+		// Not to happen: nothing ends or forgets a session that is signing. An answer the
+		// session does not have could not be repeated nor its attestations stored, so it is not
+		// given out.
+		kept.inspect_err(|_| tracing::error!(session = %pk, "signed, and the session is gone"))?;
+		tracing::info!(session = %pk, sighashes = cosigned.partial_sigs.len(),
+			"cosigned, ephemeral key deleted",
+		);
+		Ok(cosigned)
+	}
+}
+
+/// Held from the moment a session gives up its key until it has its answer. Should the request
+/// that signs be lost before that, in a panic, the session would stay marked as signing and
+/// every later request for it would wait for an answer that never comes.
+struct SigningGuard<'a> {
+	store: &'a Store,
+	session: PublicKey,
+}
+
+impl Drop for SigningGuard<'_> {
+	fn drop(&mut self) {
+		if let Some(s) = self.store.sessions.lock().get_mut(&self.session) {
+			// Does nothing to a session that has its answer.
+			s.signing_lost();
+		}
+		self.store.signing_done.notify_all();
+	}
+}
+
 /// Sessions and keys live in memory behind one mutex that is never held across an await, nor
-/// while a request is checked.
+/// while a request is checked or signed.
 /// Attestations go to postgres; a signed session stays in memory until that write succeeded and
 /// its lifetime is over, so the exact cosign request can be replayed meanwhile.
 pub struct Store {
 	sessions: parking_lot::Mutex<HashMap<PublicKey, Session>>,
+	/// Told whenever a session that was signing no longer is.
+	signing_done: parking_lot::Condvar,
 	db: Db,
 	identity: Keypair,
 	pub domain: String,
@@ -117,6 +180,7 @@ impl Store {
 		let db = Db::connect(database_url).await?;
 		Ok(Store {
 			sessions: parking_lot::Mutex::new(HashMap::new()),
+			signing_done: parking_lot::Condvar::new(),
 			db,
 			identity,
 			domain,
@@ -156,11 +220,11 @@ impl Store {
 			return Err(StoreError::Full);
 		}
 		let s = Session::new(nb_nonces, self.limits.max_nonces, owner)?;
+		let created = SessionCreated { session_pubkey: s.pubkey(), nonces: s.nonces()?.to_vec() };
 		let mut map = self.sessions.lock();
 		if map.len() >= self.limits.max_sessions {
 			return Err(StoreError::Full);
 		}
-		let created = SessionCreated { session_pubkey: s.pubkey(), nonces: s.nonces()?.to_vec() };
 		map.insert(created.session_pubkey, s);
 		tracing::info!(session = %created.session_pubkey, nonces = nb_nonces, "session created");
 		Ok(created)
@@ -205,15 +269,31 @@ impl Store {
 	/// The part of [Store::cosign] that computes, for a caller that runs it off the async
 	/// threads and stores the attestations itself with [Store::persist] when `fresh`.
 	///
-	/// Checking a request costs time that grows with its size, seconds for the largest, so it
-	/// is done with the session lock released: the lock is held to look the session up, and
-	/// again to sign. Two requests racing for one session are both checked and one signs.
+	/// Checking a request costs time that grows with its size, seconds for the largest, and so
+	/// does signing it, a second and a half for a session's default most nonces. Both are done
+	/// with the session lock released: the lock is held to look the session up, to take its key
+	/// out, and to put its answer in. Two requests racing for one session are both checked, one
+	/// gets the key and signs, and the other waits for what that one signed.
 	pub fn cosign_blocking(
 		&self,
 		pk: &PublicKey,
 		caller: &PublicKey,
 		req: &CosignRequest,
 	) -> Result<Cosigned, StoreError> {
+		match self.start_cosign(pk, caller, req)? {
+			Started::Answered(cosigned) => Ok(cosigned),
+			Started::Signing(pending) => pending.sign(),
+		}
+	}
+
+	/// [Store::cosign_blocking] up to the signing: checks the request, and takes the key out of
+	/// the session if it is to be signed.
+	pub fn start_cosign(
+		&self,
+		pk: &PublicKey,
+		caller: &PublicKey,
+		req: &CosignRequest,
+	) -> Result<Started<'_>, StoreError> {
 		let unsigned_nonces = {
 			let mut map = self.sessions.lock();
 			let s = owned(map.get_mut(pk), caller)?;
@@ -226,22 +306,29 @@ impl Store {
 		};
 
 		let mut map = self.sessions.lock();
+		// Another request has the key and is signing. What it signs is the one answer the
+		// session gives, and whether this request gets it too is known once it is there.
+		while owned(map.get(pk), caller)?.is_signing() {
+			self.signing_done.wait(&mut map);
+		}
 		let s = owned(map.get_mut(pk), caller)?;
 		// Again: checking a large request takes time, and the ttl may have run out in it, or the
 		// coordinator may have ended the session, which is then gone.
 		self.abort_if_expired(s);
-		let was_done = s.key_deleted();
-		let partial_sigs = match work {
-			Work::Sign(prepared) => s.cosign_prepared(prepared, &self.identity)?,
-			Work::Replay(request) => s.replay(&request)?,
+		let start = match work {
+			Work::Sign(prepared) => s.start_signing(prepared)?,
+			Work::Replay(request) => Start::Replay(s.replay(&request)?),
 		};
-		if !was_done {
-			tracing::info!(session = %pk, sighashes = partial_sigs.len(),
-				"cosigned, ephemeral key deleted",
-			);
+		match start {
+			Start::Sign(signing) => {
+				let guard = SigningGuard { store: self, session: *pk };
+				Ok(Started::Signing(PendingCosign { signing, guard }))
+			},
+			Start::Replay(partial_sigs) => {
+				let attestations = s.attestations().expect("signed").to_vec();
+				Ok(Started::Answered(Cosigned { partial_sigs, attestations, fresh: false }))
+			},
 		}
-		let attestations = s.attestations().expect("signed").to_vec();
-		Ok(Cosigned { partial_sigs, attestations, fresh: !was_done })
 	}
 
 	/// Ends a session its coordinator gave up on. One that has not signed is forgotten now,
@@ -249,27 +336,29 @@ impl Store {
 	/// `max_sessions`; a signed one keeps its answer. Whether this call deleted a key.
 	///
 	/// Ending a session that is not there succeeds, so does ending someone else's, which is left
-	/// as it is: the caller is told the same as for a session that is not there. Signing looks
-	/// the session up under the same lock, so nothing signs with the key once this returned.
+	/// as it is: the caller is told the same as for a session that is not there. A request takes
+	/// the key to sign under the same lock, so none starts to sign once this returned. One that
+	/// had started is left to finish, and its session is signed a moment later.
 	pub fn abort(&self, pk: &PublicKey, caller: &PublicKey) -> bool {
 		let mut map = self.sessions.lock();
-		let state = match owned(map.get(pk), caller) {
-			Ok(s) => s.state_name(),
+		let s = match owned(map.get(pk), caller) {
+			Ok(s) => s,
 			Err(_) => return false,
 		};
-		if state == StateName::Signed {
+		if s.is_signing() || s.state_name() == StateName::Signed {
 			return false;
 		}
+		let held_key = s.state_name() == StateName::Created;
 		map.remove(pk);
-		if state == StateName::Created {
+		if held_key {
 			tracing::info!(session = %pk,
 				"session ended by its coordinator, ephemeral key deleted",
 			);
 		} else {
-			// Aborted when its ttl ran out.
+			// Aborted when its ttl ran out, or poisoned.
 			tracing::info!(session = %pk, "session ended by its coordinator, it held no key");
 		}
-		state == StateName::Created
+		held_key
 	}
 
 	/// A session past its ttl gives up its key the moment it is asked to sign. The sweeper

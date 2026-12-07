@@ -11,7 +11,7 @@ use bitcoin::{
 
 use snot_cosignerd::auth::Coordinators;
 use snot_cosignerd::session::SessionError;
-use snot_cosignerd::store::{Limits, Store, StoreError};
+use snot_cosignerd::store::{Limits, Started, Store, StoreError};
 use snot_protocol::coordinator::{CoordinatorSignature, HEADER};
 use snot_protocol::crypto::Hex32;
 use snot_protocol::protocol::StateName;
@@ -246,6 +246,82 @@ async fn racing_cosigns_sign_once() {
 	for task in again.collect::<Vec<_>>() {
 		assert_eq!(task.await.unwrap(), sigs);
 	}
+}
+
+/// Signing takes a second and a half for the most sigs a session signs by default. The key is
+/// taken out of the session for it and no lock is held, so the cosigner goes on serving. The
+/// session that is signing keeps to its one answer: it is not ended, aborted or forgotten, and
+/// another request for it waits for that answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn while_a_session_signs_the_others_are_served() {
+	let (_pg, store) = store().await;
+	let created = store.create_session(1, owner()).unwrap();
+	let pk = created.session_pubkey;
+	let (request, another) = (keyspend(pk, &created.nonces[0]), keyspend(pk, &created.nonces[0]));
+	let Started::Signing(pending) = store.start_cosign(&pk, &owner(), &request).unwrap() else {
+		panic!("an open session signs");
+	};
+
+	// Every one of these takes the lock on all sessions.
+	assert_eq!(store.status(&pk).await.unwrap().state, StateName::Created, "no answer yet");
+	store.check_cosign(&pk, &owner()).unwrap();
+	let other = store.create_session(1, owner()).unwrap();
+	let other_request = keyspend(other.session_pubkey, &other.nonces[0]);
+	store.cosign(&other.session_pubkey, &owner(), &other_request).await.unwrap();
+
+	assert!(!store.abort(&pk, &owner()), "its key is with the request, which finishes");
+	let late = Instant::now() + store.limits().session_ttl * 2;
+	assert_eq!(store.expire(late).await, 0, "nor is it the sweeper's to delete");
+	assert_eq!(store.status(&pk).await.unwrap().state, StateName::Created, "or to forget");
+
+	let waiting = {
+		let (store, request) = (store.clone(), request.clone());
+		std::thread::spawn(move || {
+			let same = store.cosign_blocking(&pk, &owner(), &request);
+			(same, store.cosign_blocking(&pk, &owner(), &another))
+		})
+	};
+	std::thread::sleep(Duration::from_millis(100));
+	assert!(!waiting.is_finished(), "there is no answer to give or refuse yet");
+
+	let cosigned = pending.sign().unwrap();
+	assert!(cosigned.fresh);
+	let (same, another) = waiting.join().unwrap();
+	let same = same.unwrap();
+	assert_eq!(same.partial_sigs, cosigned.partial_sigs, "the same request gets the answer");
+	assert!(!same.fresh);
+	assert!(matches!(another, Err(StoreError::Session(SessionError::Finished))));
+	assert_eq!(store.status(&pk).await.unwrap().state, StateName::Signed);
+}
+
+/// A request that has the key and is lost before it signed, as in a panic, takes the key with
+/// it. The session is left with nothing, and whoever waited for its answer is told so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cosign_that_is_lost_leaves_nobody_waiting() {
+	let (_pg, store) = store().await;
+	let created = store.create_session(1, owner()).unwrap();
+	let pk = created.session_pubkey;
+	let request = keyspend(pk, &created.nonces[0]);
+	let Started::Signing(pending) = store.start_cosign(&pk, &owner(), &request).unwrap() else {
+		panic!("an open session signs");
+	};
+	let waiting = {
+		let (store, request) = (store.clone(), request.clone());
+		std::thread::spawn(move || store.cosign_blocking(&pk, &owner(), &request))
+	};
+	std::thread::sleep(Duration::from_millis(100));
+	assert!(!waiting.is_finished());
+
+	drop(pending);
+	let told = waiting.join().unwrap();
+	assert!(matches!(told, Err(StoreError::Session(SessionError::Poisoned))));
+	assert_eq!(store.status(&pk).await.unwrap().state, StateName::Poisoned);
+	assert!(matches!(
+		store.cosign(&pk, &owner(), &request).await,
+		Err(StoreError::Session(SessionError::Poisoned)),
+	));
+	store.expire(Instant::now() + store.limits().session_ttl).await;
+	assert_eq!(store.session_count(), 0, "and is forgotten when its time is up");
 }
 
 #[tokio::test(flavor = "multi_thread")]

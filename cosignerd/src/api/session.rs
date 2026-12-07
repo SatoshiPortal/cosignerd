@@ -228,7 +228,8 @@ pub(super) async fn status(
 		runs out: its ephemeral key and nonces are deleted, it no longer counts toward \
 		`max_sessions`, and a cosign request or status for it is answered 404 like one for a \
 		session that does not exist. A `signed` session stays signed and still answers its \
-		cosign request again.\n\n\
+		cosign request again, and one that is signing a cosign request when this call arrives \
+		finishes that.\n\n\
 		Only the coordinator that opened the session can end it. Ending a session that already \
 		ended, that does not exist, or that another coordinator opened succeeds and changes \
 		nothing, so the call can be repeated.\n\n\

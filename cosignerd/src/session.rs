@@ -28,6 +28,10 @@ pub enum SessionError {
 #[allow(clippy::large_enum_variant)]
 pub enum State {
 	Created { secrets: Box<Secrets>, pubnonces: Vec<PublicNonce> },
+	/// The key and nonces left the session with a [Signing], which is making the one answer
+	/// this session gives. They do not come back: the session ends signed, or poisoned if the
+	/// signing is lost.
+	Signing,
 	Signed { signed: Signed },
 	Aborted,
 	Poisoned,
@@ -112,6 +116,45 @@ impl Signed {
 	}
 }
 
+/// The key and nonces of a session, taken out of it to sign one checked request. There is one
+/// copy and whoever holds this holds it, so the signatures are made without the session and
+/// without a lock on it. Signed with or not, the key is overwritten when this is dropped.
+pub struct Signing {
+	secrets: Box<Secrets>,
+	prepared: PreparedCosign,
+}
+
+impl Signing {
+	/// One partial signature per sig, then the key is deleted, then one attestation per output
+	/// key. About 70 microseconds for a sig with an output key of its own, so a second and a
+	/// half for the 21845 a session signs by default.
+	pub fn sign(self, identity: &Keypair) -> Signed {
+		let Signing { mut secrets, prepared } = self;
+		let mut partial_sigs = Vec::with_capacity(prepared.sigs.len());
+		let mut output_keys = Vec::with_capacity(prepared.sigs.len());
+		let Secrets { key, nonces } = &mut *secrets;
+		for ((s, cache, aggnonce), secnonce) in prepared.sigs.into_iter().zip(nonces.iter_mut()) {
+			let session = MusigSession::new(&cache, aggnonce, &s.sighash.0);
+			partial_sigs.push(session.partial_sign(take_nonce(secnonce), key, &cache));
+			output_keys.push(cache.agg_pk());
+		}
+		drop(secrets);
+		Signed {
+			request: prepared.request,
+			partial_sigs,
+			attestations: SnotOutputKeyAttestation::sign_all(identity, &output_keys),
+		}
+	}
+}
+
+/// What a session does with a checked request.
+pub enum Start {
+	/// It gave up its key to sign the request. The result goes to [Session::finish_signing].
+	Sign(Signing),
+	/// It signed this request before, and this is its answer.
+	Replay(Vec<PartialSignature>),
+}
+
 pub struct Session {
 	pubkey: PublicKey,
 	state: State,
@@ -172,9 +215,10 @@ impl Session {
 		self.pubkey
 	}
 
+	/// A session that is signing has no answer yet, so it is still `created` to who asks.
 	pub fn state_name(&self) -> StateName {
 		match self.state {
-			State::Created { .. } => StateName::Created,
+			State::Created { .. } | State::Signing => StateName::Created,
 			State::Signed { .. } => StateName::Signed,
 			State::Aborted => StateName::Aborted,
 			State::Poisoned => StateName::Poisoned,
@@ -185,6 +229,11 @@ impl Session {
 		matches!(self.state, State::Signed { .. } | State::Aborted)
 	}
 
+	/// Whether a [Signing] has the key and is making this session's answer.
+	pub fn is_signing(&self) -> bool {
+		matches!(self.state, State::Signing)
+	}
+
 	/// Whether the sweeper may forget the session: its lifetime is over, and it either holds
 	/// nothing anyone can still ask for or its attestations are stored. A poisoned session holds
 	/// nothing either; kept, it would take up one of `max_sessions` until the next restart.
@@ -193,6 +242,8 @@ impl Session {
 		expired && match self.state {
 			// Still holds its key: the sweeper aborts it first.
 			State::Created { .. } => false,
+			// Its answer is on the way.
+			State::Signing => false,
 			State::Signed { .. } => self.persisted,
 			State::Aborted | State::Poisoned => true,
 		}
@@ -212,17 +263,18 @@ impl Session {
 	pub fn nonces(&self) -> Result<&[PublicNonce], SessionError> {
 		match &self.state {
 			State::Created { pubnonces, .. } => Ok(pubnonces),
-			State::Signed { .. } | State::Aborted => Err(SessionError::Finished),
+			State::Signing | State::Signed { .. } | State::Aborted => Err(SessionError::Finished),
 			State::Poisoned => Err(SessionError::Poisoned),
 		}
 	}
 
-	/// How many nonces a session that has not signed yet holds, `None` once it signed. What
+	/// How many nonces a session that has not signed yet holds, `None` once it signed or gave
+	/// its key up to sign: the only answer left for a request then is a repeated one. What
 	/// [PreparedCosign::new] needs to know of a session, so it can run without the session.
 	pub fn unsigned_nonces(&self) -> Result<Option<usize>, SessionError> {
 		match &self.state {
 			State::Created { pubnonces, .. } => Ok(Some(pubnonces.len())),
-			State::Signed { .. } => Ok(None),
+			State::Signing | State::Signed { .. } => Ok(None),
 			State::Aborted => Err(SessionError::Finished),
 			State::Poisoned => Err(SessionError::Poisoned),
 		}
@@ -252,13 +304,36 @@ impl Session {
 	/// meanwhile repeats its answer if it was to the same request and refuses otherwise.
 	/// Nothing here depends on the size of the request but one partial signature per sig and one
 	/// attestation per output key.
+	///
+	/// For a caller that has the session to itself. One that shares it holds it only for
+	/// [Session::start_signing] and [Session::finish_signing], and signs in between.
 	pub fn cosign_prepared(
 		&mut self,
 		prepared: PreparedCosign,
 		identity: &Keypair,
 	) -> Result<Vec<PartialSignature>, SessionError> {
+		match self.start_signing(prepared)? {
+			Start::Sign(signing) => {
+				// Nobody else can look at the session meanwhile. Should the signing panic, the
+				// session is left as one that lost its state, not as one with an answer to come.
+				self.state = State::Poisoned;
+				let signed = signing.sign(identity);
+				let sigs = signed.partial_sigs.clone();
+				self.state = State::Signed { signed };
+				Ok(sigs)
+			},
+			Start::Replay(sigs) => Ok(sigs),
+		}
+	}
+
+	/// Takes the key and nonces out of the session to sign a request that was already checked.
+	/// From here on the session holds no key, signs for no other request and is not aborted:
+	/// whoever got the [Signing] signs with it and brings the result to
+	/// [Session::finish_signing]. A session that signed repeats its answer if it was to the same
+	/// request and refuses otherwise.
+	pub fn start_signing(&mut self, prepared: PreparedCosign) -> Result<Start, SessionError> {
 		match std::mem::replace(&mut self.state, State::Poisoned) {
-			State::Created { mut secrets, pubnonces } => {
+			State::Created { secrets, pubnonces } => {
 				// Checked against another session: nothing is signed and this one stays open.
 				if prepared.session != self.pubkey || prepared.sigs.len() > secrets.nonces.len() {
 					self.state = State::Created { secrets, pubnonces };
@@ -266,23 +341,8 @@ impl Session {
 						"request was prepared for another session".into(),
 					));
 				}
-				let mut sigs = Vec::with_capacity(prepared.sigs.len());
-				let mut output_keys = Vec::with_capacity(prepared.sigs.len());
-				let Secrets { key, nonces } = &mut *secrets;
-				let nonces = nonces.iter_mut();
-				for ((s, cache, aggnonce), secnonce) in prepared.sigs.into_iter().zip(nonces) {
-					let session = MusigSession::new(&cache, aggnonce, &s.sighash.0);
-					sigs.push(session.partial_sign(take_nonce(secnonce), key, &cache));
-					output_keys.push(cache.agg_pk());
-				}
-				drop(secrets);
-				let signed = Signed {
-					request: prepared.request,
-					partial_sigs: sigs.clone(),
-					attestations: SnotOutputKeyAttestation::sign_all(identity, &output_keys),
-				};
-				self.state = State::Signed { signed };
-				Ok(sigs)
+				self.state = State::Signing;
+				Ok(Start::Sign(Signing { secrets, prepared }))
 			},
 			state @ State::Signed { .. } => {
 				let ret = match &state {
@@ -290,7 +350,12 @@ impl Session {
 					_ => unreachable!(),
 				};
 				self.state = state;
-				ret
+				ret.map(Start::Replay)
+			},
+			// The key is with another request. A caller that wants its answer waits for it.
+			State::Signing => {
+				self.state = State::Signing;
+				Err(SessionError::Finished)
 			},
 			State::Aborted => {
 				self.state = State::Aborted;
@@ -300,13 +365,34 @@ impl Session {
 		}
 	}
 
+	/// Keeps the answer the [Signing] of this session made. Only a session that is signing takes
+	/// one: there is one `Signing` for a session, so nothing else can be the case.
+	pub fn finish_signing(&mut self, signed: Signed) -> Result<(), SessionError> {
+		match self.state {
+			State::Signing => {
+				self.state = State::Signed { signed };
+				Ok(())
+			},
+			_ => Err(SessionError::Poisoned),
+		}
+	}
+
+	/// The [Signing] of this session was dropped without an answer, in a panic. Its key went
+	/// with it, so the session is left with nothing, like any other that lost its state.
+	/// Does nothing to a session that is not signing.
+	pub fn signing_lost(&mut self) {
+		if self.is_signing() {
+			self.state = State::Poisoned;
+		}
+	}
+
 	/// The answer a signed session gave, if `request` is the one it answered.
 	pub fn replay(&self, request: &RequestDigest) -> Result<Vec<PartialSignature>, SessionError> {
 		match &self.state {
 			State::Signed { signed } => signed.replay(request),
 			State::Poisoned => Err(SessionError::Poisoned),
 			// A session that has not signed has no answer to repeat.
-			State::Created { .. } | State::Aborted => Err(SessionError::Finished),
+			State::Created { .. } | State::Signing | State::Aborted => Err(SessionError::Finished),
 		}
 	}
 
@@ -316,7 +402,9 @@ impl Session {
 				self.state = State::Aborted;
 				true
 			},
-			state @ (State::Signed { .. } | State::Aborted) => {
+			// A session that is signing has no key to delete: the request that signs has it,
+			// and deletes it when it is done.
+			state @ (State::Signing | State::Signed { .. } | State::Aborted) => {
 				self.state = state;
 				false
 			},
@@ -603,6 +691,66 @@ mod test {
 		assert_eq!(s.replay(&RequestDigest::of(&first)).unwrap(), sigs);
 		assert!(matches!(s.replay(&RequestDigest::of(&second)), Err(SessionError::Finished)));
 		assert_eq!(s.signed().unwrap().partial_sigs, sigs, "the refused request changed nothing");
+	}
+
+	/// A session that is shared gives its key to the request that signs, which then signs
+	/// without it. Until the answer is back the session signs for nothing else, and it is
+	/// neither aborted nor forgotten: the key is no longer its own to delete.
+	#[test]
+	fn a_session_gives_its_key_to_one_request() {
+		let mut s = Session::new(2, 1024, owner()).unwrap();
+		let (first, second) = (request(&s, [0, 1]), request(&s, [0, 1]));
+		let prepare = |req| PreparedCosign::new(&s.pubkey(), 2, req).unwrap();
+		let (a, a_again, b) = (prepare(&first), prepare(&first), prepare(&second));
+		let ttl = Duration::from_secs(60);
+
+		let Start::Sign(signing) = s.start_signing(a).unwrap() else {
+			panic!("an open session signs");
+		};
+		assert!(s.is_signing());
+		assert_eq!(s.state_name(), StateName::Created, "it has no answer yet");
+		assert_eq!(s.unsigned_nonces().unwrap(), None, "and no nonce to check a request against");
+		assert!(matches!(s.nonces(), Err(SessionError::Finished)));
+		for other in [a_again, b] {
+			assert!(matches!(s.start_signing(other), Err(SessionError::Finished)));
+		}
+		assert!(matches!(s.replay(&RequestDigest::of(&first)), Err(SessionError::Finished)));
+		assert!(!s.abort());
+		assert!(s.is_signing(), "abort left it alone");
+		assert!(!s.evictable(s.created_at + ttl, ttl));
+
+		let signed = signing.sign(&identity());
+		let sigs = signed.partial_sigs.clone();
+		s.finish_signing(signed.clone()).unwrap();
+		assert_eq!(s.state_name(), StateName::Signed);
+		assert_eq!(s.replay(&RequestDigest::of(&first)).unwrap(), sigs);
+		assert!(matches!(s.replay(&RequestDigest::of(&second)), Err(SessionError::Finished)));
+		assert!(matches!(s.finish_signing(signed), Err(SessionError::Poisoned)), "one answer");
+		s.signing_lost();
+		assert_eq!(s.signed().unwrap().partial_sigs, sigs, "neither changed what it signed");
+	}
+
+	#[test]
+	fn a_signing_that_is_lost_leaves_a_session_without_a_key() {
+		let mut s = Session::new(2, 1024, owner()).unwrap();
+		let req = request(&s, [0, 1]);
+		let prepare = || PreparedCosign::new(&s.pubkey(), 2, &req).unwrap();
+		let (a, a_again) = (prepare(), prepare());
+		let ttl = Duration::from_secs(60);
+
+		let Start::Sign(signing) = s.start_signing(a).unwrap() else {
+			panic!("an open session signs");
+		};
+		drop(signing);
+		s.signing_lost();
+		assert_eq!(s.state_name(), StateName::Poisoned);
+		assert!(matches!(s.start_signing(a_again), Err(SessionError::Poisoned)));
+		assert!(matches!(s.unsigned_nonces(), Err(SessionError::Poisoned)));
+		assert!(s.evictable(s.created_at + ttl, ttl), "it is forgotten like any other");
+
+		let mut open = Session::new(1, 1024, owner()).unwrap();
+		open.signing_lost();
+		assert_eq!(open.state_name(), StateName::Created, "only a session that is signing");
 	}
 
 	#[test]
