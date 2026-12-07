@@ -21,6 +21,7 @@ use crate::secp::{PublicKey, Scalar};
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CosignRequest {
+	/// Only what `sigs` signs for: a transaction no entry names is refused.
 	#[serde(with = "tx_hex")]
 	#[cfg_attr(feature = "utoipa", schema(value_type = Vec<crate::openapi::Transaction>))]
 	pub transactions: Vec<Transaction>,
@@ -132,6 +133,8 @@ pub enum DataError {
 	Empty,
 	#[error("sig {0} and sig {1} both spend outpoint {2}")]
 	DuplicateOutpoint(usize, usize, bitcoin::OutPoint),
+	#[error("transaction {0}: no sig signs for it")]
+	UnusedTransaction(usize),
 }
 
 mod tx_hex {
@@ -186,6 +189,12 @@ pub fn validate(data: &CosignRequest) -> Result<(), DataError> {
 		if let Some(other) = spent.insert(outpoint, k) {
 			return Err(DataError::DuplicateOutpoint(k, other, outpoint));
 		}
+	}
+	// A transaction nobody signs for has no business here, and it is cheap to send: twelve
+	// bytes make one, and holding it with its hash cache takes some 300. With this, a request
+	// has no more transactions than sigs, and a session no more sigs than nonces.
+	if let Some(unused) = first_on_tx.iter().position(Option::is_none) {
+		return Err(DataError::UnusedTransaction(unused));
 	}
 	Ok(())
 }
@@ -272,6 +281,25 @@ mod test {
 			sigs: vec![spec(0), spec(1)],
 		};
 		assert!(validate(&distinct).is_ok());
+	}
+
+	#[test]
+	fn rejects_a_transaction_nobody_signs_for() {
+		let (a, b) = (OutPoint::new(Txid::from_byte_array([7; 32]), 0), OutPoint::null());
+		let mut data = CosignRequest {
+			transactions: vec![spend(a, 1), spend(b, 2), spend(a, 3)],
+			sigs: vec![spec(0), spec(1)],
+		};
+		assert!(matches!(validate(&data), Err(DataError::UnusedTransaction(2))));
+		data.sigs = vec![spec(2)];
+		assert!(matches!(validate(&data), Err(DataError::UnusedTransaction(0))));
+		// One that could not be signed for at all, the cheapest to send.
+		let empty = Transaction { input: vec![], output: vec![], ..spend(a, 1) };
+		data.transactions = vec![spend(a, 1), empty];
+		data.sigs = vec![spec(0)];
+		assert!(matches!(validate(&data), Err(DataError::UnusedTransaction(1))));
+		data.transactions.pop();
+		assert!(validate(&data).is_ok());
 	}
 
 	fn tx(inputs: &[OutPoint], value: u64) -> Transaction {

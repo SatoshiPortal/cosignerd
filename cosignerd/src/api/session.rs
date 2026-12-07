@@ -102,7 +102,7 @@ fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {
 	description = "Only taproot key-spend is supported. Every `sigs` entry names an input of one \
 		of the `transactions`, its prevouts, and the complete MuSig2 signer set for it. The \
 		cosigner computes the sighash and refuses a request in which one outpoint is spent by two \
-		signatures.\n\n\
+		signatures, or which carries a transaction no entry signs for.\n\n\
 		MuSig2 partial signing needs the aggregate key and the aggregate nonce. Both depend on \
 		every participant and the cosigner only knows itself, so each entry carries `pubkeys`, the \
 		complete list of keys in the aggregate in aggregation order, and `agg_nonce`, the sum of \
@@ -138,8 +138,9 @@ fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {
 	responses(
 		(status = 200, description = "OK", body = CosignResponse),
 		(status = 400, description = "Malformed transaction, prevout or sighash spec, an outpoint \
-			spent twice, a signer set without the session's key, an input that does not spend an \
-			output of its signer set, or more sigs than the session has nonces.",
+			spent twice, a transaction nothing signs for, a signer set without the session's key, \
+			an input that does not spend an output of its signer set, or more sigs than the \
+			session has nonces.",
 			body = ErrorResponse),
 		(status = 404, description = "No such session, it expired or its coordinator ended it, or \
 			another coordinator opened it.", body = ErrorResponse),
