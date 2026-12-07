@@ -25,6 +25,63 @@ With attestations from several reputable cosigners I can convince others that
 no conflicting transaction can exist. The guarantee holds if only one of them
 was honest.
 
+## Architecture
+
+There are two components.
+
+`cosignerd` runs a cosigner. Its API hands out ephemeral keys and takes
+part in the signing ceremony with them.
+
+`registryd` keeps a list of cosigners. A client asks it for cosigners
+willing to cosign. Every cosigner is tied to a domain name: it serves
+`https://<domain>/.well-known/snot`, which names its key, and the registry
+checks that file before it lists the cosigner and keeps checking it after.
+
+Domain names are there to make sybil attacks expensive. In a sybil attack one
+party runs many cosigners and ends up being the whole set, so "one honest
+cosigner" means nothing.
+
+## Running a cosigner
+
+A cosigner needs a domain, TLS in front of it and a PostgreSQL database. The
+cosigner itself speaks plain HTTP.
+
+Write a config file from `cosignerd/cosignerd.default.toml`, then create the
+cosigner. This sets up the database and writes a fresh identity key and
+`.well-known/snot` into `data_dir`. It refuses to run twice, since a new key
+would be a new cosigner:
+
+```sh
+cosignerd -C cosignerd.toml create
+```
+
+Start it:
+
+```sh
+cosignerd -C cosignerd.toml start
+```
+
+Put a TLS proxy on `cosigner.example.com` that forwards `/api/v1` and
+`/.well-known/snot` to the cosigner. The registry fetches both over https
+and answers a challenge, so the cosigner must be reachable there under
+exactly that name.
+
+Register with a registry. Read the cosigner's key from its info endpoint and
+hand it to the registry with the domain:
+
+```sh
+curl https://cosigner.example.com/api/v1/info      # prints the pubkey
+curl -X POST https://registry.example.com/api/v1/cosigner \
+  -H 'content-type: application/json' \
+  -d '{"pubkey": "<pubkey>", "domain": "cosigner.example.com"}'
+```
+
+Sessions expire after `session_ttl` (default 60 seconds) and at most
+`max_sessions` (default 1000) are open at once. A session asks for at most
+`max_nonces` nonces (default 21845), one per sighash it will sign, and a cosign
+request body is at most `max_cosign_body_bytes` (default 64 MiB). All are in
+the config file.
+
 ## Example usage
 
 ### A time-locked vault

@@ -1,0 +1,10 @@
+# Pass to registryd with -C. Every key can also be set as REGISTRYD_<KEY>, which wins over
+# the file. Optional values are commented out and show their default.
+
+#listen = "127.0.0.1:3541"
+database_url = "postgres://snot:secret@localhost/snot_registry"
+# Local testing only: accept http and loopback/private addresses.
+#allow_insecure = false
+
+# How often every cosigner is checked (well-known reachable and consistent).
+#health_check_interval = "60s"
