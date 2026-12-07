@@ -148,7 +148,7 @@
           "session"
         ],
         "summary": "Start a new cosigning session",
-        "description": "The cosigner returns `session_pubkey`, a fresh ephemeral key, and `nb_nonces` MuSig2 public nonces.\n\nThe caller supplies `nb_nonces` and must make sure it has enough nonces for its session: `sigs[i]` of the cosign request signs with nonce `i`, and a request with more sigs than nonces is refused. Fewer is fine, the rest go unused. An empty body means one nonce. The most nonces a session may ask for is the operator's `max_nonces` (default 21845).\n\nThe session belongs to the coordinator key that signed this request. Only that key can cosign with it.",
+        "description": "The cosigner returns `session_pubkey`, a fresh ephemeral key, and `nb_nonces` MuSig2 public nonces.\n\nThe caller supplies `nb_nonces` and must make sure it has enough nonces for its session: `sigs[i]` of the cosign request signs with nonce `i`, and a request with more sigs than nonces is refused. Fewer is fine, the rest go unused. An empty body or `null` means one nonce. The most nonces a session may ask for is the operator's `max_nonces` (default 21845).\n\nThe session belongs to the coordinator key that signed this request. Only that key can cosign with it.",
         "operationId": "create_session",
         "requestBody": {
           "content": {

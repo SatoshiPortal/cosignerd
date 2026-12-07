@@ -518,3 +518,42 @@ async fn bad_requests_get_an_error_body() {
 		assert!(body["message"].is_string(), "{}", body);
 	}
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn generated_client_registers_lists_and_verifies() {
+	use snot_protocol::attestation::SnotOutputKeyAttestation;
+	use snot_registry::VerifyAttestation;
+	use snot_registry_client::apis::configuration::Configuration;
+	use snot_registry_client::apis::{default_api, Error};
+	use snot_registry_client::apis::default_api::ListCosignersError;
+
+	let pg = TempPg::start();
+	let reg = registry(&pg, true).await;
+	let config = Configuration {
+		base_path: reg.trim_end_matches("/api/v1/cosigner").to_owned(),
+		..Configuration::default()
+	};
+
+	let (domain, pubkey) = domain_for_store(&pg, 20).await;
+	let req = RegisterRequest { pubkey, domain: domain.clone() };
+	let cosigner = default_api::register_cosigner(&config, req).await.unwrap();
+	assert_eq!(cosigner.domain, domain);
+	let page = default_api::list_cosigners(&config, None, Some(&pubkey.to_string()), None, None)
+		.await.unwrap();
+	assert_eq!(page.cosigners, vec![cosigner]);
+
+	let identity = Keypair::from_secret_bytes([20; 32]).unwrap();
+	let attestation = SnotOutputKeyAttestation::sign(&identity, identity.x_only_public_key().0);
+	let verdict = default_api::verify_attestation(&config, VerifyAttestation { attestation })
+		.await.unwrap();
+	assert!(verdict.valid && verdict.signature_valid && verdict.registered);
+
+	let err = default_api::list_cosigners(&config, None, Some("nope"), None, None).await;
+	match err {
+		Err(Error::ResponseError(r)) => {
+			assert_eq!(r.status, StatusCode::BAD_REQUEST);
+			assert!(matches!(r.entity, Some(ListCosignersError::Status400(_))), "{}", r.content);
+		},
+		other => panic!("expected an error answer: {:?}", other.map(|_| ())),
+	}
+}

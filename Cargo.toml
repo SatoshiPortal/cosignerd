@@ -6,6 +6,8 @@ members = [
 	"registry",
 	"testing",
 	"swagger-ui",
+	"cosignerd-client",
+	"registry-client",
 ]
 
 [workspace.dependencies]

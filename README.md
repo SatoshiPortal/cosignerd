@@ -39,6 +39,12 @@ checks that file before it lists the cosigner and keeps checking it after,
 together with a challenge to the cosigner itself. A cosigner that fails its
 checks for `max_unhealthy_duration` (default 7 days) is dropped from the list.
 
+Both serve their OpenAPI spec at `/api-docs/openapi.json`. The Rust clients
+`snot-cosignerd-client` and `snot-registry-client` are generated from those
+specs with `just generate-static-files` and use the `snot-protocol` and
+`snot-registry` types. `snot_cosignerd_client::coordinator::CoordinatorAuth`
+signs every request, which every cosigner asks of its coordinators.
+
 Domain names are there to make sybil attacks expensive. In a sybil attack one
 party runs many cosigners and ends up being the whole set, so "one honest
 cosigner" means nothing.

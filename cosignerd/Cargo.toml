@@ -44,7 +44,9 @@ tracing-subscriber = { workspace = true }
 figment = { version = "0.10", features = ["toml", "env"] }
 
 [dev-dependencies]
+snot-cosignerd-client = { path = "../cosignerd-client" }
 snot-testing = { path = "../testing" }
+reqwest-middleware = "0.5"
 figment = { version = "0.10", features = ["toml", "env", "test"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

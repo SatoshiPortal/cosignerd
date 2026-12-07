@@ -1,0 +1,5 @@
+cosignerd/openapi.json linguist-generated gitlab-generated
+registry/openapi.json linguist-generated gitlab-generated
+cosignerd-client/** linguist-generated gitlab-generated
+registry-client/** linguist-generated gitlab-generated
+Cargo.lock -linguist-generated -gitlab-generated

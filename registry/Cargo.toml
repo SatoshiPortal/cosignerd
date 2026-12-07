@@ -60,5 +60,6 @@ base64 = { version = "0.22", optional = true }
 
 [dev-dependencies]
 snot-cosignerd = { path = "../cosignerd" }
+snot-registry-client = { path = "../registry-client" }
 snot-testing = { path = "../testing" }
 figment = { version = "0.10", features = ["toml", "env", "test"] }

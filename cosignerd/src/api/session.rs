@@ -38,7 +38,8 @@ pub(super) async fn limits(
 	Ok(Json(store.limits().session_limits()))
 }
 
-/// An empty body means one nonce.
+/// An empty body means one nonce, and so does `null`, which is how a generated client
+/// spells no body.
 #[utoipa::path(
 	post,
 	path = "/api/v1/session",
@@ -49,9 +50,9 @@ pub(super) async fn limits(
 		MuSig2 public nonces.\n\n\
 		The caller supplies `nb_nonces` and must make sure it has enough nonces for its \
 		session: `sigs[i]` of the cosign request signs with nonce `i`, and a request with more \
-		sigs than nonces is refused. Fewer is fine, the rest go unused. An empty body means one \
-		nonce. The most nonces a session may ask for is the operator's `max_nonces` (default \
-		21845).\n\n\
+		sigs than nonces is refused. Fewer is fine, the rest go unused. An empty body or `null` \
+		means one nonce. The most nonces a session may ask for is the operator's `max_nonces` \
+		(default 21845).\n\n\
 		The session belongs to the coordinator key that signed this request. Only that key can \
 		cosign with it.",
 	request_body = CreateSession,
@@ -78,9 +79,9 @@ pub(super) async fn create_session(
 	let nb_nonces = if body.iter().all(u8::is_ascii_whitespace) {
 		1
 	} else {
-		serde_json::from_slice::<CreateSession>(&body)
+		serde_json::from_slice::<Option<CreateSession>>(&body)
 			.map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?
-			.nb_nonces
+			.map_or(1, |c| c.nb_nonces)
 	};
 	Ok(Json(store.create_session(nb_nonces, owner)?))
 }

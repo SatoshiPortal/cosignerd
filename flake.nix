@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
   };
@@ -12,6 +12,12 @@
         unstable = nixpkgs-unstable.legacyPackages.${system};
         # The Rust toolchain comes from unstable.
         rustPlatform = unstable.rustPlatform;
+        # Pinned like the bark repo's: another version churns every generated client file.
+        openapiGeneratorCli =
+          assert pkgs.lib.assertMsg (pkgs.openapi-generator-cli.version == "7.22.0")
+            ("openapi-generator-cli is ${pkgs.openapi-generator-cli.version}, expected 7.22.0; "
+              + "regenerate the clients and bump this pin");
+          pkgs.openapi-generator-cli;
         cosignerd = rustPlatform.buildRustPackage {
           pname = "snot";
           version = "0.1.0";
@@ -53,7 +59,7 @@
             # registry tests start a temporary postgres
             postgresql
             diesel-cli
-          ]);
+          ]) ++ [ openapiGeneratorCli ];
 
           RUST_SRC_PATH = "${rustPlatform.rustLibSrc}";
         };
