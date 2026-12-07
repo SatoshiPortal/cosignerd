@@ -1,0 +1,222 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use snot_protocol::attestation::SnotOutputKeyAttestation;
+use snot_protocol::challenge::ChallengeResponse;
+use snot_protocol::crypto::Hex32;
+use snot_protocol::protocol::{CosignRequest, SessionCreated, SessionStatus, StateName};
+use snot_protocol::secp::musig::PartialSignature;
+use snot_protocol::secp::{Keypair, PublicKey};
+
+use crate::db::{Db, DbError};
+use crate::session::{Session, SessionError};
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+	#[error("unknown session")]
+	NotFound,
+	#[error("session limit reached, retry later")]
+	Full,
+	#[error(transparent)]
+	Session(#[from] SessionError),
+	#[error("database: {0}")]
+	Db(#[from] DbError),
+}
+
+/// What one cosigner is willing to hold in memory and read from a caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+	pub session_ttl: Duration,
+	pub max_sessions: usize,
+	/// Every nonce is a secret held in memory until the session ends.
+	pub max_nonces: usize,
+	/// Every sig of a cosign request carries its signer set and the prevouts of its transaction.
+	pub max_cosign_body_bytes: usize,
+}
+
+impl Default for Limits {
+	fn default() -> Self {
+		Limits {
+			session_ttl: Duration::from_secs(60),
+			max_sessions: 1000,
+			// Enough for a full round of captaind at its default nb_round_nonces of 8: a
+			// tree of 4^8 outputs has 21845 internal nodes, and the request to sign them
+			// all fits in 64 MiB.
+			max_nonces: 21845,
+			max_cosign_body_bytes: 64 * 1024 * 1024,
+		}
+	}
+}
+
+/// How long storing the attestations of one session may take before it is left to the sweeper.
+const PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sessions and keys live in memory behind one mutex that is never held across an await.
+/// Attestations go to postgres; a signed session stays in memory until that write succeeded and
+/// its lifetime is over, so the exact cosign request can be replayed meanwhile.
+pub struct Store {
+	sessions: parking_lot::Mutex<HashMap<PublicKey, Session>>,
+	db: Db,
+	identity: Keypair,
+	pub domain: String,
+	limits: Limits,
+}
+
+impl Store {
+	pub async fn connect(
+		database_url: &str,
+		identity: Keypair,
+		domain: String,
+		limits: Limits,
+	) -> Result<Store, StoreError> {
+		let db = Db::connect(database_url).await?;
+		Ok(Store {
+			sessions: parking_lot::Mutex::new(HashMap::new()),
+			db,
+			identity,
+			domain,
+			limits,
+		})
+	}
+
+	pub fn identity_pubkey(&self) -> PublicKey {
+		self.identity.public_key()
+	}
+
+	pub fn limits(&self) -> &Limits {
+		&self.limits
+	}
+
+	pub fn challenge(&self, challenge: Hex32) -> ChallengeResponse {
+		ChallengeResponse::sign(&self.identity, &self.domain, challenge)
+	}
+
+	pub fn create_session(&self, nb_nonces: usize) -> Result<SessionCreated, StoreError> {
+		let s = Session::new(nb_nonces, self.limits.max_nonces)?;
+		let mut map = self.sessions.lock();
+		if map.len() >= self.limits.max_sessions {
+			return Err(StoreError::Full);
+		}
+		let created = SessionCreated { session_pubkey: s.pubkey(), nonces: s.nonces()?.to_vec() };
+		map.insert(created.session_pubkey, s);
+		tracing::info!(session = %created.session_pubkey, nonces = nb_nonces, "session created");
+		Ok(created)
+	}
+
+	/// Whether a cosign for `pk` can succeed, cheap enough to ask before its body is read: the
+	/// session is in memory and either still holds its key or can replay its answer.
+	pub fn check_cosign(&self, pk: &PublicKey) -> Result<(), StoreError> {
+		let mut map = self.sessions.lock();
+		let s = map.get_mut(pk).ok_or(StoreError::NotFound)?;
+		self.abort_if_expired(s);
+		match s.state_name() {
+			StateName::Created | StateName::Signed => Ok(()),
+			StateName::Aborted => Err(SessionError::Finished.into()),
+			StateName::Poisoned => Err(SessionError::Poisoned.into()),
+		}
+	}
+
+	/// Partial signatures and the attestations over the output keys signed under.
+	pub async fn cosign(
+		&self,
+		pk: &PublicKey,
+		req: &CosignRequest,
+	) -> Result<(Vec<PartialSignature>, Vec<SnotOutputKeyAttestation>), StoreError> {
+		let (sigs, att, fresh) = {
+			let mut map = self.sessions.lock();
+			let s = map.get_mut(pk).ok_or(StoreError::NotFound)?;
+			self.abort_if_expired(s);
+			let was_done = s.key_deleted();
+			let sigs = s.cosign(req, &self.identity)?;
+			if !was_done {
+				tracing::info!(session = %pk, sighashes = sigs.len(),
+					"cosigned, ephemeral key deleted",
+				);
+			}
+			let att = s.attestations().expect("signed").to_vec();
+			(sigs, att, !was_done)
+		};
+		if fresh {
+			self.persist(pk).await;
+		}
+		Ok((sigs, att))
+	}
+
+	/// A session past its ttl gives up its key the moment it is asked to sign. The sweeper
+	/// comes by every ten seconds; left to it, a key would sign for up to that much longer
+	/// than `session_ttl` says. A session that signed in time still replays its answer.
+	fn abort_if_expired(&self, s: &mut Session) {
+		let expired = Instant::now().duration_since(s.created_at) >= self.limits.session_ttl;
+		if expired && s.abort() {
+			tracing::info!(session = %s.pubkey(),
+				"session expired before cosign, ephemeral key deleted",
+			);
+		}
+	}
+
+	/// Best effort: on failure the session stays in memory and the sweeper retries.
+	async fn persist(&self, pk: &PublicKey) {
+		let att = match self.sessions.lock().get(pk) {
+			Some(s) if !s.persisted => s.attestations().map(|a| a.to_vec()),
+			_ => None,
+		};
+		let Some(att) = att else { return };
+		// A cosign answer waits for this. The signatures are made and the key is gone, so a
+		// database that hangs must not keep them from the caller.
+		match tokio::time::timeout(PERSIST_TIMEOUT, self.db.insert(pk, &att)).await {
+			Ok(Ok(())) => {
+				if let Some(s) = self.sessions.lock().get_mut(pk) {
+					s.persisted = true;
+				}
+			},
+			Ok(Err(e)) => tracing::error!(session = %pk, "persisting attestations failed: {}", e),
+			Err(_) => tracing::error!(session = %pk, "persisting attestations timed out"),
+		}
+	}
+
+	pub async fn status(&self, pk: &PublicKey) -> Result<SessionStatus, StoreError> {
+		let in_memory = self.sessions.lock().get(pk)
+			.map(|s| (s.state_name(), s.attestations().map(|a| a.to_vec())));
+		if let Some((state, attestations)) = in_memory {
+			return Ok(SessionStatus { session_pubkey: *pk, state, attestations });
+		}
+		match self.db.get(pk).await? {
+			Some(att) => Ok(SessionStatus {
+				session_pubkey: *pk,
+				state: StateName::Signed,
+				attestations: Some(att),
+			}),
+			None => Err(StoreError::NotFound),
+		}
+	}
+
+	pub async fn expire(&self, now: Instant) -> usize {
+		let (aborted, to_persist) = {
+			let mut map = self.sessions.lock();
+			let mut aborted = 0;
+			let mut to_persist = Vec::new();
+			for s in map.values_mut() {
+				let expired = now.duration_since(s.created_at) >= self.limits.session_ttl;
+				if expired && s.abort() {
+					aborted += 1;
+					tracing::info!(session = %s.pubkey(),
+						"session expired before cosign, ephemeral key deleted",
+					);
+				}
+				if s.signed().is_some() && !s.persisted {
+					to_persist.push(s.pubkey());
+				}
+			}
+			(aborted, to_persist)
+		};
+		for pk in to_persist {
+			self.persist(&pk).await;
+		}
+		self.sessions.lock().retain(|_, s| !s.evictable(now, self.limits.session_ttl));
+		aborted
+	}
+
+	pub fn session_count(&self) -> usize {
+		self.sessions.lock().len()
+	}
+}

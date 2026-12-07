@@ -1,0 +1,11 @@
+[package]
+name = "snot-testing"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Team Second <hello@second.tech>"]
+repository = "https://gitlab.com/ark-bitcoin/cosignerd"
+publish = false
+
+[dependencies]
+rand = { workspace = true }
