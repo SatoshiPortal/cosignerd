@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
 use axum::http::{StatusCode, header};
 use axum::routing::post;
 use reqwest_middleware::ClientBuilder;
@@ -13,7 +14,7 @@ use snot_cosignerd::auth::Coordinators;
 use snot_cosignerd::store::{Limits, Store};
 use snot_cosignerd_client::apis::configuration::Configuration;
 use snot_cosignerd_client::apis::{identity_api, session_api, Error};
-use snot_cosignerd_client::coordinator::CoordinatorAuth;
+use snot_cosignerd_client::coordinator::{CoordinatorAuth, MAX_ANSWER_BYTES};
 use snot_cosignerd_client::models::{CosignRequest, CreateSession, StateName};
 use snot_protocol::secp::Keypair;
 
@@ -138,4 +139,45 @@ async fn a_redirect_from_a_cosigner_is_not_followed() {
 	let told = session_api::create_session(&following, None).await.unwrap_err();
 	assert!(told.to_string().contains("redirected to"), "{}", told);
 	assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// Everything an error was caused by, in one line.
+fn causes(e: &dyn std::error::Error) -> String {
+	let mut said = e.to_string();
+	let mut cause = e.source();
+	while let Some(c) = cause {
+		said = format!("{}: {}", said, c);
+		cause = c.source();
+	}
+	said
+}
+
+/// The generated calls read an answer to its end before they look at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_too_large_is_not_read() {
+	const JSON: [(header::HeaderName, &str); 1] = [(header::CONTENT_TYPE, "application/json")];
+	let key = Keypair::from_secret_bytes([5u8; 32]).unwrap();
+	let open = |cosigner: String| async move {
+		let refused = session_api::create_session(&config(&cosigner, Some(&key)), None).await;
+		causes(&refused.unwrap_err())
+	};
+
+	// With a length, one byte over.
+	let large = Router::new().route(
+		"/api/v1/session",
+		post(|| async { (JSON, vec![b' '; MAX_ANSWER_BYTES + 1]) }),
+	);
+	let said = open(serve(large).await).await;
+	assert!(said.contains("length limit exceeded"), "{}", said);
+
+	// Without a length and without an end. Unbounded, this runs into the client's timeout.
+	let endless = Router::new().route(
+		"/api/v1/session",
+		post(|| async {
+			let chunk = || Ok::<_, std::io::Error>(vec![b' '; 64 * 1024]);
+			(JSON, Body::from_stream(futures_util::stream::repeat_with(chunk)))
+		}),
+	);
+	let said = open(serve(endless).await).await;
+	assert!(said.contains("length limit exceeded"), "{}", said);
 }

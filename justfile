@@ -25,7 +25,7 @@ generate-cosignerd-client: dump-cosignerd-openapi-schema
 		--additional-properties reqwestDefaultFeatures="rustls"
 	just _fix-client cosignerd-client
 	cargo add -q --package snot-cosignerd-client --path protocol
-	cargo add -q --package snot-cosignerd-client http@1 async-trait@0.1
+	cargo add -q --package snot-cosignerd-client http@1 async-trait@0.1 http-body-util@0.1
 	rm cosignerd-client/src/models/*.rs
 	cp cosignerd/helpers/models.rs cosignerd-client/src/models/mod.rs
 	cp cosignerd/helpers/coordinator.rs cosignerd-client/src/coordinator.rs

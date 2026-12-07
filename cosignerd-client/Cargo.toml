@@ -16,6 +16,7 @@ reqwest-middleware = { version = "^0.5", features = ["json", "multipart", "query
 snot-protocol = { version = "0.1.0", path = "../protocol" }
 http = "1"
 async-trait = "0.1"
+http-body-util = "0.1"
 
 [features]
 default = ["rustls"]

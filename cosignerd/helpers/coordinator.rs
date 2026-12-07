@@ -7,12 +7,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::Extensions;
 use http::header::HeaderValue;
-use reqwest::{Request, Response};
+use http_body_util::Limited;
+use reqwest::{Body, Request, Response, ResponseBuilderExt};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Error, Middleware, Next, Result};
 
 use snot_protocol::coordinator::{self, CoordinatorSignature};
 use snot_protocol::domain;
 use snot_protocol::secp::Keypair;
+
+/// The most that is read of one answer. An honest answer is about 135 bytes for each nonce
+/// asked for, or about 330 for each signature, which is a partial signature and at most one
+/// attestation. For the 21845 nonces a session has at most by default that is 2.9 MB and
+/// 7.2 MB. A cosigner that gives a session more than some 50000 nonces can answer with more
+/// than is read here.
+pub const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Adds the `snot-coordinator` header to every request, signed over its method, path and body.
 ///
@@ -20,7 +28,8 @@ use snot_protocol::secp::Keypair;
 /// cosigner.
 ///
 /// The client underneath must not follow redirects, see [`CoordinatorAuth::client`]. An answer
-/// that came from somewhere else than the URL that was asked is refused.
+/// that came from somewhere else than the URL that was asked is refused, and reading one
+/// fails once more than [`MAX_ANSWER_BYTES`] of it have arrived.
 pub struct CoordinatorAuth {
 	key: Keypair,
 }
@@ -81,6 +90,23 @@ impl Middleware for CoordinatorAuth {
 				answer.url(),
 			))));
 		}
-		Ok(answer)
+		Ok(limited(answer))
 	}
+}
+
+/// The same answer with a body that ends in an error after `MAX_ANSWER_BYTES`. The length an
+/// answer announces is the sender's word and a chunked one has none, so the bytes are counted
+/// as they arrive. Without this a cosigner fills the coordinator's memory for as long as the
+/// timeout lets it.
+fn limited(answer: Response) -> Response {
+	let url = answer.url().clone();
+	let (parts, body) = http::Response::<Body>::from(answer).into_parts();
+	let mut limited = http::Response::builder().status(parts.status).version(parts.version);
+	*limited.headers_mut().expect("a new builder holds no error") = parts.headers;
+	*limited.extensions_mut().expect("a new builder holds no error") = parts.extensions;
+	limited
+		.url(url)
+		.body(Body::wrap(Limited::new(body, MAX_ANSWER_BYTES)))
+		.expect("status, version and headers of an answer")
+		.into()
 }
