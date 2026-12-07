@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use snot_protocol::attestation::SnotOutputKeyAttestation;
 use snot_protocol::protocol::StateName;
+use snot_protocol::secp::ffi::MUSIG_SECNONCE_SIZE;
 use snot_protocol::secp::musig::{
 	new_nonce_pair, AggregatedNonce, KeyAggCache, PartialSignature, PublicNonce, SecretNonce,
 	Session as MusigSession, SessionSecretRand,
@@ -26,10 +27,39 @@ pub enum SessionError {
 
 #[allow(clippy::large_enum_variant)]
 pub enum State {
-	Created { key: Keypair, secnonces: Vec<SecretNonce>, pubnonces: Vec<PublicNonce> },
+	Created { secrets: Box<Secrets>, pubnonces: Vec<PublicNonce> },
 	Signed { signed: Signed },
 	Aborted,
 	Poisoned,
+}
+
+/// The ephemeral key and its secret nonces, overwritten when dropped. Boxed, so moving a session
+/// (a state change, the session map growing) moves a pointer instead of leaving copies behind.
+/// Best effort only: the compiler may still leave copies on the stack.
+pub struct Secrets {
+	key: Keypair,
+	nonces: Vec<SecretNonce>,
+}
+
+impl Secrets {
+	fn wipe(&mut self) {
+		self.key.non_secure_erase();
+		for n in &mut self.nonces {
+			n.non_secure_erase();
+		}
+	}
+}
+
+impl Drop for Secrets {
+	fn drop(&mut self) {
+		self.wipe();
+	}
+}
+
+/// Moves a nonce out to sign with and leaves zeros behind, as libsecp256k1 does with the nonce it
+/// signed with. A zeroed nonce is refused if anything signs with it.
+fn take_nonce(n: &mut SecretNonce) -> SecretNonce {
+	std::mem::replace(n, SecretNonce::dangerous_from_bytes([0; MUSIG_SECNONCE_SIZE]))
 }
 
 /// SHA256 of a cosign request as this cosigner writes it out. It stands in for the request a
@@ -128,7 +158,10 @@ impl Session {
 		}
 		Ok(Session {
 			pubkey: key.public_key(),
-			state: State::Created { key, secnonces, pubnonces },
+			state: State::Created {
+				secrets: Box::new(Secrets { key, nonces: secnonces }),
+				pubnonces,
+			},
 			created_at: Instant::now(),
 			persisted: false,
 			owner,
@@ -192,22 +225,24 @@ impl Session {
 		identity: &Keypair,
 	) -> Result<Vec<PartialSignature>, SessionError> {
 		match std::mem::replace(&mut self.state, State::Poisoned) {
-			State::Created { key, secnonces, pubnonces } => {
-				let prepared = match prepare_cosign(&key.public_key(), &pubnonces, req) {
+			State::Created { mut secrets, pubnonces } => {
+				let prepared = match prepare_cosign(&secrets.key.public_key(), &pubnonces, req) {
 					Ok(p) => p,
 					Err(e) => {
-						self.state = State::Created { key, secnonces, pubnonces };
+						self.state = State::Created { secrets, pubnonces };
 						return Err(e);
 					},
 				};
 				let mut sigs = Vec::with_capacity(prepared.len());
 				let mut output_keys = Vec::with_capacity(prepared.len());
-				for ((s, cache, aggnonce), secnonce) in prepared.into_iter().zip(secnonces) {
+				let Secrets { key, nonces } = &mut *secrets;
+				let nonces = nonces.iter_mut();
+				for ((s, cache, aggnonce), secnonce) in prepared.into_iter().zip(nonces) {
 					let session = MusigSession::new(&cache, aggnonce, &s.sighash.0);
-					sigs.push(session.partial_sign(secnonce, &key, &cache));
+					sigs.push(session.partial_sign(take_nonce(secnonce), key, &cache));
 					output_keys.push(cache.agg_pk());
 				}
-				let _ = key;
+				drop(secrets);
 				let signed = Signed {
 					request: RequestDigest::of(req),
 					partial_sigs: sigs.clone(),
@@ -519,6 +554,27 @@ mod test {
 		assert_eq!(poisoned.state_name(), StateName::Poisoned);
 		assert!(!poisoned.evictable(poisoned.created_at + ttl / 2, ttl));
 		assert!(poisoned.evictable(poisoned.created_at + ttl, ttl));
+	}
+
+	#[test]
+	fn a_taken_nonce_leaves_zeros() {
+		let rand = SessionSecretRand::assume_uniformly_random(rand::random());
+		let other = other();
+		let (mut n, _) =
+			new_nonce_pair(rand, None, Some(other.secret_key()), other.public_key(), None, None);
+		assert_ne!(take_nonce(&mut n).dangerous_into_bytes(), [0; MUSIG_SECNONCE_SIZE]);
+		assert_eq!(n.dangerous_into_bytes(), [0; MUSIG_SECNONCE_SIZE]);
+	}
+
+	#[test]
+	fn wipe_overwrites_the_key_and_every_nonce() {
+		let s = Session::new(3, 1024, owner()).unwrap();
+		let State::Created { mut secrets, .. } = s.state else { unreachable!() };
+		secrets.wipe();
+		assert_eq!(secrets.key.to_secret_bytes(), [1; 32], "secp256k1's placeholder key");
+		for n in &mut secrets.nonces {
+			assert_eq!(take_nonce(n).dangerous_into_bytes(), [0; MUSIG_SECNONCE_SIZE]);
+		}
 	}
 
 	#[test]
