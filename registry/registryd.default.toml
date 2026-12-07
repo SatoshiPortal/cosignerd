@@ -6,5 +6,7 @@ database_url = "postgres://snot:secret@localhost/snot_registry"
 # Local testing only: accept http and loopback/private addresses.
 #allow_insecure = false
 
-# How often every cosigner is checked (well-known reachable and consistent).
+# How often every cosigner is checked: well-known file, challenge and info.
 #health_check_interval = "60s"
+# A cosigner that has not passed a check for this long is removed.
+#max_unhealthy_duration = "7d"

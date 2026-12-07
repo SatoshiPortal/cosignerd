@@ -29,8 +29,10 @@ A registration is accepted when two independent checks pass: the domain serves t
 challenge with a signature by that pubkey bound to the domain. The first check shows control of \
 the domain, the second control of the key.
 
-The registry re-checks every cosigner's well-known file on a schedule and records the result in \
-`healthy` and `checked_at`. Clients read the list; they never need to contact a cosigner to \
+The registry repeats both checks for every cosigner on a schedule, checks that \
+`https://<domain>/api/v1/info` still names the key, and records the result in `healthy` and \
+`checked_at`. A cosigner that has not passed a check for the registry's `max_unhealthy_duration` \
+(default 7 days) is removed. Clients read the list; they never need to contact a cosigner to \
 learn its status.";
 
 #[derive(OpenApi)]

@@ -45,8 +45,8 @@ pub struct Cosigner {
 	pub registered_at: DateTime<Utc>,
 	/// Last successful registration of this pubkey.
 	pub updated_at: DateTime<Utc>,
-	/// Result of the registry's last health check: the cosigner answered at its domain with
-	/// the registered pubkey. None until the first check.
+	/// Result of the registry's last health check: the domain still publishes the registered
+	/// pubkey and the cosigner behind it answers a challenge with it. None until the first check.
 	pub healthy: Option<bool>,
 	pub checked_at: Option<DateTime<Utc>>,
 }

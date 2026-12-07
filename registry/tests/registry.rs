@@ -318,12 +318,19 @@ async fn health_job_marks_live_and_dead_cosigners() {
 		"an upsert is optimistic; the job corrects it",
 	);
 
-	let (total, healthy) = snot_registry::health::check_all(&reg).await.unwrap();
+	let day = Duration::from_secs(24 * 60 * 60);
+	let (total, healthy) = snot_registry::health::check_all(&reg, day).await.unwrap();
 	assert_eq!((total, healthy), (2, 1));
 	for c in db.all().await.unwrap() {
 		assert_eq!(c.healthy, Some(c.domain == live_domain), "{}", c.domain);
 		assert!(c.checked_at.is_some());
 	}
+
+	// The cutoff is taken when the pass starts, so a cosigner that passes during it stays.
+	let (total, healthy) = snot_registry::health::check_all(&reg, Duration::ZERO).await.unwrap();
+	assert_eq!((total, healthy), (2, 1));
+	let left = db.all().await.unwrap().into_iter().map(|c| c.pubkey).collect::<Vec<_>>();
+	assert_eq!(left, vec![live_pk], "the dead cosigner is removed");
 }
 
 /// A domain answers with whatever its owner likes. The registry reads a bounded part of it.

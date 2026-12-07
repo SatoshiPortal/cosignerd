@@ -47,6 +47,7 @@ struct Row {
 	updated_at: DateTime<Utc>,
 	healthy: Option<bool>,
 	checked_at: Option<DateTime<Utc>>,
+	healthy_at: DateTime<Utc>,
 }
 
 impl TryFrom<Row> for Cosigner {
@@ -109,6 +110,7 @@ impl Db {
 			updated_at: now,
 			healthy: Some(true),
 			checked_at: Some(now),
+			healthy_at: now,
 		};
 		let stored: Row = diesel::insert_into(dsl::cosigners)
 			.values(&row)
@@ -119,6 +121,7 @@ impl Db {
 				dsl::updated_at.eq(excluded(dsl::updated_at)),
 				dsl::healthy.eq(excluded(dsl::healthy)),
 				dsl::checked_at.eq(excluded(dsl::checked_at)),
+				dsl::healthy_at.eq(excluded(dsl::healthy_at)),
 			))
 			.returning(Row::as_returning())
 			.get_result(&mut self.conn().await?)
@@ -197,17 +200,46 @@ impl Db {
 		}
 	}
 
-	pub async fn mark_health(
+	pub async fn mark_healthy(
 		&self,
 		pubkey: &snot_protocol::secp::PublicKey,
-		healthy: bool,
 	) -> Result<(), DbError> {
 		use cosigners::dsl;
+		let now = Utc::now();
 		diesel::update(dsl::cosigners.filter(dsl::pubkey.eq(pubkey.to_string())))
-			.set((dsl::healthy.eq(Some(healthy)), dsl::checked_at.eq(Some(Utc::now()))))
+			.set((
+				dsl::healthy.eq(Some(true)),
+				dsl::checked_at.eq(Some(now)),
+				dsl::healthy_at.eq(now),
+			))
 			.execute(&mut self.conn().await?)
 			.await?;
 		Ok(())
+	}
+
+	pub async fn mark_unhealthy(
+		&self,
+		pubkey: &snot_protocol::secp::PublicKey,
+	) -> Result<(), DbError> {
+		use cosigners::dsl;
+		diesel::update(dsl::cosigners.filter(dsl::pubkey.eq(pubkey.to_string())))
+			.set((dsl::healthy.eq(Some(false)), dsl::checked_at.eq(Some(Utc::now()))))
+			.execute(&mut self.conn().await?)
+			.await?;
+		Ok(())
+	}
+
+	/// Deletes every cosigner whose last passing check is before `cutoff`, returning their
+	/// pubkeys and domains.
+	pub async fn prune_unhealthy(
+		&self,
+		cutoff: DateTime<Utc>,
+	) -> Result<Vec<(String, String)>, DbError> {
+		use cosigners::dsl;
+		Ok(diesel::delete(dsl::cosigners.filter(dsl::healthy_at.lt(cutoff)))
+			.returning((dsl::pubkey, dsl::domain))
+			.get_results(&mut self.conn().await?)
+			.await?)
 	}
 }
 

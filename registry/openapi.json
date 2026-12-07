@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SNOT registry",
-    "description": "Directory of SNOT cosigners keyed by domain.\n\nA registration is accepted when two independent checks pass: the domain serves the pubkey at `https://<domain>/.well-known/snot`, and the cosigner at `https://<domain>/api/v1` answers a fresh challenge with a signature by that pubkey bound to the domain. The first check shows control of the domain, the second control of the key.\n\nThe registry re-checks every cosigner's well-known file on a schedule and records the result in `healthy` and `checked_at`. Clients read the list; they never need to contact a cosigner to learn its status.",
+    "description": "Directory of SNOT cosigners keyed by domain.\n\nA registration is accepted when two independent checks pass: the domain serves the pubkey at `https://<domain>/.well-known/snot`, and the cosigner at `https://<domain>/api/v1` answers a fresh challenge with a signature by that pubkey bound to the domain. The first check shows control of the domain, the second control of the key.\n\nThe registry repeats both checks for every cosigner on a schedule, checks that `https://<domain>/api/v1/info` still names the key, and records the result in `healthy` and `checked_at`. A cosigner that has not passed a check for the registry's `max_unhealthy_duration` (default 7 days) is removed. Clients read the list; they never need to contact a cosigner to learn its status.",
     "contact": {
       "name": "Team Second",
       "email": "hello@second.tech"
@@ -264,7 +264,7 @@
               "boolean",
               "null"
             ],
-            "description": "Result of the registry's last health check: the cosigner answered at its domain with\nthe registered pubkey. None until the first check."
+            "description": "Result of the registry's last health check: the domain still publishes the registered\npubkey and the cosigner behind it answers a challenge with it. None until the first check."
           },
           "pubkey": {
             "$ref": "#/components/schemas/PublicKey"

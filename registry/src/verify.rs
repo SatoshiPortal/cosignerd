@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 
 use snot_protocol::challenge::{ChallengeRequest, ChallengeResponse};
 use snot_protocol::crypto::Hex32;
+use snot_protocol::protocol::Info;
 use snot_protocol::secp::PublicKey;
 
 use crate::RegisterRequest;
@@ -27,16 +28,18 @@ pub enum VerifyError {
 	WellKnownDomain(String, String),
 	#[error("challenge signature invalid for domain")]
 	ChallengeSignature,
+	#[error("info pubkey {found} does not match {expected}")]
+	InfoMismatch { expected: PublicKey, found: PublicKey },
 	#[error("verifying as many registrations as the registry does at once, try again")]
 	Busy,
 }
 
-/// The most the registry reads of an answer. The well-known file and a challenge answer are a
-/// few hundred bytes each; what a domain sends is up to whoever registers it, and the registry
-/// asks every listed domain again on every health check.
+/// The most the registry reads of an answer. The well-known file, a challenge answer and the
+/// info document are a few hundred bytes each; what a domain sends is up to whoever registers
+/// it, and the registry asks every listed domain again on every health check.
 const MAX_ANSWER_BYTES: usize = 16 * 1024;
 
-/// Registrations the registry verifies at once. Each has it make two requests to a host and
+/// Registrations the registry verifies at once. Each has it make three requests to a host and
 /// port of the caller's choosing and wait up to ten seconds for every answer, and anybody may
 /// ask. Without a bound the registry is a way to have someone else open connections, as many
 /// as one cares to ask for.
@@ -112,6 +115,14 @@ impl Verifier {
 		let answer: ChallengeResponse = read_json(&url, resp).await?;
 		if !answer.verify(&req.pubkey, &domain, challenge) {
 			return Err(VerifyError::ChallengeSignature);
+		}
+
+		let info: Info = self.get_json(&format!("{}/api/v1/info", base)).await?;
+		if info.cosigner_pubkey != req.pubkey {
+			return Err(VerifyError::InfoMismatch {
+				expected: req.pubkey,
+				found: info.cosigner_pubkey,
+			});
 		}
 		Ok(Verified { domain })
 	}
@@ -198,18 +209,12 @@ fn is_public(ip: IpAddr) -> bool {
 }
 
 impl Verifier {
-	/// The cosigner answers at its domain and advertises the registered pubkey. Same request
-	/// as the first registration check, without the challenge.
-	pub async fn healthy(&self, domain: &str, pubkey: &PublicKey) -> bool {
-		let Ok(domain) = normalize_domain(domain) else { return false };
-		let base = format!("{}://{}", if self.allow_insecure { "http" } else { "https" }, domain);
-		match self.get_json::<WellKnown>(&format!("{}/.well-known/snot", base)).await {
-			Ok(wk) => {
-				wk.cosigner_pubkey == *pubkey
-					&& normalize_domain(&wk.domain).ok().as_deref() == Some(domain.as_str())
-			},
-			Err(_) => false,
-		}
+	/// The registration checks again: the domain still publishes the pubkey and the cosigner
+	/// behind it is up and holds the key. A static well-known file alone would pass while the
+	/// cosigner is down.
+	pub async fn healthy(&self, domain: &str, pubkey: &PublicKey) -> Option<Verified> {
+		let req = RegisterRequest { pubkey: *pubkey, domain: domain.to_owned() };
+		self.verify(&req).await.ok()
 	}
 }
 

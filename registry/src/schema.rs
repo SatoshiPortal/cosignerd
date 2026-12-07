@@ -8,5 +8,6 @@ diesel::table! {
 		updated_at -> Timestamptz,
 		healthy -> Nullable<Bool>,
 		checked_at -> Nullable<Timestamptz>,
+		healthy_at -> Timestamptz,
 	}
 }

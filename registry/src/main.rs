@@ -1,3 +1,4 @@
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -41,14 +42,23 @@ async fn start(cfg: Config) -> anyhow::Result<()> {
 	}
 	let db = Db::connect(&cfg.database_url).await?;
 	let reg = Arc::new(Registry { db, verifier: Verifier::new(cfg.allow_insecure) });
-	tokio::spawn(snot_registry::health::run(
+	let health = tokio::spawn(snot_registry::health::run(
 		reg.clone(),
 		cfg.health_check_interval,
+		cfg.max_unhealthy_duration,
 	));
 	let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
 	tracing::info!("listening on {}", cfg.listen);
-	axum::serve(listener, router(reg)).with_graceful_shutdown(shutdown_signal()).await?;
-	Ok(())
+	let serve = axum::serve(listener, router(reg)).with_graceful_shutdown(shutdown_signal());
+	tokio::select! {
+		served = serve.into_future() => Ok(served?),
+		// The job never returns. A registry that goes on without it lists every cosigner
+		// with the health it last had, for good; better to stop and be restarted.
+		stopped = health => match stopped {
+			Err(e) => Err(e).context("the health job stopped"),
+			Ok(()) => anyhow::bail!("the health job stopped"),
+		},
+	}
 }
 
 #[tokio::main]

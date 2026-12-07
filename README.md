@@ -35,7 +35,9 @@ part in the signing ceremony with them.
 `registryd` keeps a list of cosigners. A client asks it for cosigners
 willing to cosign. Every cosigner is tied to a domain name: it serves
 `https://<domain>/.well-known/snot`, which names its key, and the registry
-checks that file before it lists the cosigner and keeps checking it after.
+checks that file before it lists the cosigner and keeps checking it after,
+together with a challenge to the cosigner itself. A cosigner that fails its
+checks for `max_unhealthy_duration` (default 7 days) is dropped from the list.
 
 Domain names are there to make sybil attacks expensive. In a sybil attack one
 party runs many cosigners and ends up being the whole set, so "one honest

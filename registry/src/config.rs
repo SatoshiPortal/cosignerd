@@ -20,9 +20,12 @@ pub struct Config {
 	pub database_url: String,
 	/// Accept http and private/loopback addresses for domains. Local testing only.
 	pub allow_insecure: bool,
-	/// How often the registry checks every cosigner's well-known file.
+	/// How often the registry checks every cosigner.
 	#[serde(with = "duration")]
 	pub health_check_interval: Duration,
+	/// A cosigner that has not passed a check for this long is removed.
+	#[serde(with = "duration")]
+	pub max_unhealthy_duration: Duration,
 }
 
 impl Default for Config {
@@ -32,6 +35,7 @@ impl Default for Config {
 			database_url: String::new(),
 			allow_insecure: false,
 			health_check_interval: Duration::from_secs(60),
+			max_unhealthy_duration: Duration::from_secs(7 * 24 * 60 * 60),
 		}
 	}
 }
@@ -47,6 +51,11 @@ pub fn load(file: &Path) -> Result<Config, figment::Error> {
 		return Err(figment::Error::from(
 			"database_url is required (config file or REGISTRYD_DATABASE_URL)",
 		));
+	}
+	// The health job sleeps this long between passes. At zero it asks every cosigner again
+	// the moment it has asked them all, without end.
+	if config.health_check_interval.is_zero() {
+		return Err(figment::Error::from("health_check_interval must be more than zero"));
 	}
 	Ok(config)
 }
@@ -100,6 +109,31 @@ mod test {
 			assert_eq!(c.database_url, "postgres://file");
 			assert_eq!(c.listen.to_string(), "0.0.0.0:2000", "env beats file");
 			assert!(c.allow_insecure, "env beats default");
+			Ok(())
+		});
+	}
+
+	#[test]
+	fn the_health_job_gets_an_interval_it_can_sleep() {
+		figment::Jail::expect_with(|jail| {
+			jail.clear_env();
+			let with = |jail: &mut figment::Jail, line: &str| {
+				jail.create_file(
+					"r.toml",
+					&format!("database_url = \"postgres://x\"\n{}\n", line),
+				)?;
+				load(Path::new("r.toml"))
+			};
+			assert_eq!(
+				with(jail, "health_check_interval = \"1s\"")?.health_check_interval.as_secs(),
+				1,
+			);
+			let e = with(jail, "health_check_interval = \"0s\"").unwrap_err();
+			assert!(e.to_string().contains("must be more than zero"), "{}", e);
+			assert!(with(jail, "health_check_interval = \"often\"").is_err());
+			// Never removing a cosigner is a choice an operator can make, however it is spelled.
+			let never = with(jail, "max_unhealthy_duration = \"1000000y\"")?.max_unhealthy_duration;
+			assert!(never > Duration::from_secs(1_000_000 * 365 * 24 * 60 * 60));
 			Ok(())
 		});
 	}
