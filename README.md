@@ -43,7 +43,10 @@ Both serve their OpenAPI spec at `/api-docs/openapi.json`. The Rust clients
 `snot-cosignerd-client` and `snot-registry-client` are generated from those
 specs with `just generate-static-files` and use the `snot-protocol` and
 `snot-registry` types. `snot_cosignerd_client::coordinator::CoordinatorAuth`
-signs every request, which every cosigner asks of its coordinators.
+signs every request, which every cosigner asks of its coordinators. Build the
+HTTP client with `CoordinatorAuth::client`: a cosigner is somebody else's
+server, and that client follows none of its redirects and gives up on it
+after a timeout.
 
 Domain names are there to make sybil attacks expensive. In a sybil attack one
 party runs many cosigners and ends up being the whole set, so "one honest

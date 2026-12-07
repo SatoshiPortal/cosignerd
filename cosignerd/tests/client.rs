@@ -1,7 +1,12 @@
 //! The generated client against a running cosigner.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use axum::Router;
+use axum::http::{StatusCode, header};
+use axum::routing::post;
 use reqwest_middleware::ClientBuilder;
 
 use snot_cosignerd::auth::Coordinators;
@@ -33,15 +38,19 @@ async fn cosigner(coordinator: &Keypair) -> (TempPg, Arc<Store>, String) {
 }
 
 fn config(domain: &str, coordinator: Option<&Keypair>) -> Configuration {
-	let mut client = ClientBuilder::new(reqwest_middleware::reqwest::Client::new());
-	if let Some(key) = coordinator {
-		client = client.with(CoordinatorAuth::new(*key));
-	}
-	Configuration {
-		base_path: format!("http://{}", domain),
-		client: client.build(),
-		..Configuration::default()
-	}
+	let client = match coordinator {
+		Some(key) => CoordinatorAuth::client(*key, Duration::from_secs(10)).unwrap(),
+		None => ClientBuilder::new(reqwest_middleware::reqwest::Client::new()).build(),
+	};
+	Configuration { base_path: format!("http://{}", domain), client, ..Configuration::default() }
+}
+
+/// Something that answers on a local port, and the `host:port` it answers at.
+async fn serve(app: Router) -> String {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap().to_string();
+	tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	addr
 }
 
 fn status<T>(e: Error<T>) -> u16 {
@@ -89,4 +98,44 @@ async fn generated_client_signs_as_a_coordinator() {
 	session_api::abort(&signed, &session).await.unwrap();
 	let gone = session_api::status(&signed, &session).await.unwrap_err();
 	assert_eq!(status(gone), 404);
+}
+
+/// A cosigner is somebody else's server. One that answers with a redirect would otherwise have
+/// the coordinator send its signed request to any address the coordinator can reach.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_from_a_cosigner_is_not_followed() {
+	let key = Keypair::from_secret_bytes([5u8; 32]).unwrap();
+	let hits = Arc::new(AtomicUsize::new(0));
+	let count = hits.clone();
+	let internal = serve(Router::new().route(
+		"/internal",
+		post(move || {
+			count.fetch_add(1, Ordering::SeqCst);
+			async {}
+		}),
+	))
+	.await;
+	let location = format!("http://{}/internal", internal);
+	let cosigner = serve(Router::new().route(
+		"/api/v1/session",
+		post(move || {
+			let location = location.clone();
+			async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, location)]) }
+		}),
+	))
+	.await;
+
+	let refused = session_api::create_session(&config(&cosigner, Some(&key)), None).await;
+	assert!(refused.is_err(), "a redirect is not a session");
+	assert_eq!(hits.load(Ordering::SeqCst), 0, "the signed request went nowhere else");
+
+	// A client built another way follows, and is told.
+	let client = ClientBuilder::new(reqwest_middleware::reqwest::Client::new())
+		.with(CoordinatorAuth::new(key))
+		.build();
+	let base_path = format!("http://{}", cosigner);
+	let following = Configuration { base_path, client, ..Configuration::default() };
+	let told = session_api::create_session(&following, None).await.unwrap_err();
+	assert!(told.to_string().contains("redirected to"), "{}", told);
+	assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
