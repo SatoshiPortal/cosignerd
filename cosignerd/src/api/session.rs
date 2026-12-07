@@ -110,12 +110,17 @@ fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {
 		The session returned `nonces` at creation. `sigs[i]` signs with `nonces[i]`. For every \
 		`i` in `0..sigs.len()` the cosigner requires:\n\n\
 		1. `sigs.len() <= nonces.len()`; unused nonces at the tail are never signed with\n\
-		2. exactly one `j` with `sigs[i].pubkeys[j] == session_pubkey`\n\n\
+		2. exactly one `j` with `sigs[i].pubkeys[j] == session_pubkey`\n\
+		3. the prevout of the signed input, `sigs[i].prevouts[sigs[i].input_index]`, is the \
+		taproot output `OP_1 <key>` of the aggregate of `sigs[i].pubkeys` tweaked as \
+		`sigs[i].tweak` says, which is the key the signature is for\n\n\
 		and then signs sighash `i` with secret nonce `i` against `sigs[i].agg_nonce`. Any rule \
-		broken gives 400.\n\n\
-		The cosigner does not verify the other signers' keys or the aggregate nonce. A wrong \
-		foreign key, or an aggregate that leaves out nonce `i`, yields a partial signature that \
-		will not aggregate into a valid signature, so nothing can be spent with it.\n\n\
+		broken gives 400. Rule 3 catches a signer set, a key order or a tweak other than the one \
+		the output was made with; the prevouts of inputs the request does not sign for are not \
+		looked at.\n\n\
+		The cosigner cannot verify the aggregate nonce. An aggregate that leaves out nonce `i` \
+		yields a partial signature that will not aggregate into a valid signature, so nothing \
+		can be spent with it.\n\n\
 		After this call the ephemeral secret is gone and the session is `signed`. The response \
 		carries the partial signatures, in the order of `sigs`, and one attestation per distinct \
 		taproot output key signed under. The same request returns the same answer again for as \
@@ -132,8 +137,9 @@ fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {
 	responses(
 		(status = 200, description = "OK", body = CosignResponse),
 		(status = 400, description = "Malformed transaction, prevout or sighash spec, an outpoint \
-			spent twice, a signer set without the session's key, or more sigs than the session \
-			has nonces.", body = ErrorResponse),
+			spent twice, a signer set without the session's key, an input that does not spend an \
+			output of its signer set, or more sigs than the session has nonces.",
+			body = ErrorResponse),
 		(status = 404, description = "No such session, it expired, or another coordinator opened \
 			it.", body = ErrorResponse),
 		(status = 409, description = "The session has ended: it was aborted, or `session_ttl` \

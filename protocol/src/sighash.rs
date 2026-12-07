@@ -10,9 +10,10 @@ use crate::crypto::{Hex32, Sighash};
 use crate::secp::musig::{AggregatedNonce, KeyAggCache};
 use crate::secp::{PublicKey, Scalar};
 
-// Only taproot key-path spends (BIP341 key spend, BIP340 signature) are supported.
-// Segwit v0, legacy and taproot script-path inputs are rejected because MuSig2
-// produces a single schnorr signature for the aggregate key and nothing else.
+// Only taproot key-path spends (BIP341 key spend, BIP340 signature) are supported: MuSig2
+// produces a single schnorr signature for the aggregate key and nothing else. Nothing here
+// looks at what kind of output an input spends; the cosigner refuses to sign for one that
+// is not the taproot output of the aggregate key.
 // A SigSpec must list the prevouts of every input of its transaction, since the
 // taproot sighash commits to all of them.
 

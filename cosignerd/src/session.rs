@@ -8,7 +8,7 @@ use snot_protocol::secp::musig::{
 	new_nonce_pair, AggregatedNonce, KeyAggCache, PartialSignature, PublicNonce, SecretNonce,
 	Session as MusigSession, SessionSecretRand,
 };
-use snot_protocol::secp::{Keypair, PublicKey};
+use snot_protocol::secp::{Keypair, PublicKey, XOnlyPublicKey};
 use snot_protocol::sighash::{self, apply_tweak, CosignRequest, DataError, Signable};
 
 #[derive(Debug, thiserror::Error)]
@@ -341,10 +341,20 @@ pub struct PreparedCosign {
 impl PreparedCosign {
 	/// `session` is the session's ephemeral key and `nb_nonces` how many nonces it returned.
 	/// The cosign request uses nonce `i` for `sigs[i]`. For every i in 0..sigs.len() we require:
-	///   1. sigs.len() <= nb_nonces; unused nonces at the tail are never signed with
-	///   2. exactly one j with sigs[i].pubkeys[j] == session
+	///
+	/// 1. sigs.len() <= nb_nonces; unused nonces at the tail are never signed with
+	/// 2. exactly one j with sigs[i].pubkeys[j] == session
+	/// 3. the prevout of the signed input is the taproot output of the tweaked aggregate of
+	///    sigs[i].pubkeys, the key the signature is for
+	///
 	/// and then sign sighash i with secret nonce i against sigs[i].agg_nonce. Whether that
 	/// aggregate contains nonce i is not checkable; if it doesn't, the signature won't verify.
+	///
+	/// Rule 3 costs the caller nothing: a key-path signature under one key for an output of
+	/// another is not valid anywhere, since the sighash commits to the script of the output.
+	/// It makes the outpoint bookkeeping exact, an outpoint counted as signed is one this key
+	/// can spend, and it turns a wrong key order or tweak into an error instead of a dead
+	/// signature and an attestation for a key nobody meant.
 	pub fn new(
 		session: &PublicKey,
 		nb_nonces: usize,
@@ -375,10 +385,31 @@ impl PreparedCosign {
 			let mut cache = KeyAggCache::new(&keys);
 			apply_tweak(&mut cache, &s.tweak)
 				.map_err(|e| SessionError::InvalidCosign(format!("sig {}: {}", i, e)))?;
+			// 3. validate made sure the prevout is there.
+			let spent = &spec.prevouts[spec.input_index].script_pubkey;
+			if !is_taproot_output_of(spent, &cache.agg_pk()) {
+				return Err(SessionError::InvalidCosign(format!(
+					"sig {}: input {} does not spend a taproot output of the aggregate key {}",
+					i,
+					spec.input_index,
+					cache.agg_pk(),
+				)));
+			}
 			sigs.push((s, cache, spec.agg_nonce));
 		}
 		Ok(PreparedCosign { session: *session, request: RequestDigest::of(req), sigs })
 	}
+}
+
+/// `OP_1 <32 byte key>`, the script of a taproot output with this output key.
+fn is_taproot_output_of(script: &bitcoin::Script, output_key: &XOnlyPublicKey) -> bool {
+	const OP_1: u8 = 0x51;
+	const PUSH_32: u8 = 0x20;
+	let bytes = script.as_bytes();
+	bytes.len() == 34
+		&& bytes[0] == OP_1
+		&& bytes[1] == PUSH_32
+		&& bytes[2..] == output_key.to_byte_array()
 }
 
 #[cfg(test)]
@@ -401,10 +432,21 @@ mod test {
 		Keypair::from_secret_bytes([3u8; 32]).unwrap()
 	}
 
+	fn p2tr(output_key: &XOnlyPublicKey) -> ScriptBuf {
+		let mut script = vec![0x51, 0x20];
+		script.extend_from_slice(&output_key.to_byte_array());
+		ScriptBuf::from_bytes(script)
+	}
+
 	/// Two inputs signed by a two-of-two of `other` and the session, aggregating the session's
-	/// nonces `which[0]` and `which[1]`. The other signer's nonces are fresh.
+	/// nonces `which[0]` and `which[1]`. The other signer's nonces are fresh. Both inputs spend
+	/// outputs of that two-of-two, tweaked for key-path only.
 	fn request(s: &Session, which: [usize; 2]) -> CosignRequest {
-		let spk = ScriptBuf::new_op_return([1]);
+		let keys = vec![other().public_key(), s.pubkey()];
+		let tweak = Tweak::Bip341 { merkle_root: None };
+		let mut cache = KeyAggCache::new(&keys.iter().collect::<Vec<_>>());
+		apply_tweak(&mut cache, &tweak).unwrap();
+		let spk = p2tr(&cache.agg_pk());
 		let tx = bitcoin::Transaction {
 			version: bitcoin::transaction::Version::TWO,
 			lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -421,8 +463,6 @@ mod test {
 			TxOut { value: Amount::from_sat(10), script_pubkey: spk.clone() },
 			TxOut { value: Amount::from_sat(20), script_pubkey: spk },
 		];
-		let keys = vec![other().public_key(), s.pubkey()];
-		let cache = KeyAggCache::new(&keys.iter().collect::<Vec<_>>());
 		let ours = s.nonces().unwrap();
 		let spec = |input: usize, nonce: usize| {
 			let rand = SessionSecretRand::assume_uniformly_random(rand::random());
@@ -439,7 +479,7 @@ mod test {
 				input_index: input,
 				prevouts: prevouts.clone(),
 				sighash_type: SighashType::Default,
-				tweak: Tweak::Bip341 { merkle_root: None },
+				tweak,
 				pubkeys: keys.clone(),
 				agg_nonce: AggregatedNonce::new(&[&theirs, &ours[nonce]]),
 			}
@@ -600,6 +640,70 @@ mod test {
 		s.abort();
 		assert!(matches!(s.replay(&digest), Err(SessionError::Finished)));
 		assert!(matches!(s.unsigned_nonces(), Err(SessionError::Finished)));
+	}
+
+	/// A signature is only made for an input that spends an output of the key it is made under.
+	#[test]
+	fn only_outputs_of_the_aggregate_key_are_signed_for() {
+		let mut s = Session::new(2, 1024, owner()).unwrap();
+		let good = request(&s, [0, 1]);
+		let refused = |s: &mut Session, req: &CosignRequest, what: &str| {
+			match s.cosign(req, &identity()) {
+				Err(SessionError::InvalidCosign(e)) => {
+					assert!(e.contains("does not spend a taproot output"), "{}: {}", what, e)
+				},
+				other => panic!("{}: {:?}", what, other.map(|_| ())),
+			}
+			assert_eq!(s.state_name(), StateName::Created, "{}: nothing was signed", what);
+		};
+
+		// The output was made for the tweaked key, the request names the untweaked one.
+		let mut untweaked = good.clone();
+		untweaked.sigs.iter_mut().for_each(|sig| sig.tweak = Tweak::None);
+		refused(&mut s, &untweaked, "wrong tweak");
+
+		let mut other_root = good.clone();
+		let root = snot_protocol::crypto::Hex32([9; 32]);
+		other_root.sigs[1].tweak = Tweak::Bip341 { merkle_root: Some(root) };
+		refused(&mut s, &other_root, "wrong merkle root");
+
+		// The order of the keys is part of the aggregate.
+		let mut reordered = good.clone();
+		reordered.sigs[0].pubkeys.reverse();
+		refused(&mut s, &reordered, "wrong key order");
+
+		let mut extra_signer = good.clone();
+		extra_signer.sigs[0].pubkeys.push(identity().public_key());
+		refused(&mut s, &extra_signer, "another signer set");
+
+		let with_spk = |spk: ScriptBuf| {
+			let mut req = good.clone();
+			req.sigs.iter_mut().for_each(|sig| sig.prevouts[0].script_pubkey = spk.clone());
+			req
+		};
+		let key = good.sigs[0].prevouts[0].script_pubkey.as_bytes()[2..].to_vec();
+		let mut segwit_v0 = vec![0x00, 0x20];
+		segwit_v0.extend_from_slice(&key);
+		let mut future_version = vec![0x52, 0x20];
+		future_version.extend_from_slice(&key);
+		let mut trailing = good.sigs[0].prevouts[0].script_pubkey.to_bytes();
+		trailing.push(0x51);
+		for (what, spk) in [
+			("no script", ScriptBuf::new()),
+			("not an output script", ScriptBuf::new_op_return([1])),
+			("segwit v0", ScriptBuf::from_bytes(segwit_v0)),
+			("witness v2", ScriptBuf::from_bytes(future_version)),
+			("trailing opcode", ScriptBuf::from_bytes(trailing)),
+			("another key", p2tr(&identity().x_only_public_key().0)),
+		] {
+			refused(&mut s, &with_spk(spk), what);
+		}
+
+		// Inputs the request does not sign for are someone else's and may be anything.
+		let mut one_of_two = good.clone();
+		one_of_two.sigs.truncate(1);
+		one_of_two.sigs[0].prevouts[1].script_pubkey = ScriptBuf::new_op_return([1]);
+		assert_eq!(s.cosign(&one_of_two, &identity()).unwrap().len(), 1);
 	}
 
 	#[test]
