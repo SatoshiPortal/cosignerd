@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -45,15 +46,15 @@ impl SnotOutputKeyAttestation {
 		}
 	}
 
-	/// One attestation per distinct key; `taproot_output_keys` may repeat.
+	/// One attestation per distinct key, in the order each key first appears;
+	/// `taproot_output_keys` may repeat.
 	pub fn sign_all(identity_key: &Keypair, taproot_output_keys: &[XOnlyPublicKey]) -> Vec<Self> {
-		let mut keys: Vec<XOnlyPublicKey> = Vec::new();
-		for k in taproot_output_keys {
-			if !keys.contains(k) {
-				keys.push(*k);
-			}
-		}
-		keys.into_iter().map(|k| Self::sign(identity_key, k)).collect()
+		let mut seen = HashSet::with_capacity(taproot_output_keys.len());
+		taproot_output_keys
+			.iter()
+			.filter(|k| seen.insert(**k))
+			.map(|k| Self::sign(identity_key, *k))
+			.collect()
 	}
 
 	pub fn verify(&self) -> bool {

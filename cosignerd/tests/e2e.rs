@@ -210,6 +210,44 @@ fn keyspend(
 	}
 }
 
+/// Requests are checked with the session lock released, so many can be ready to sign at once.
+/// The key signs for exactly one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_cosigns_sign_once() {
+	let (_pg, store) = store().await;
+	let created = store.create_session(1, owner()).unwrap();
+	let pk = created.session_pubkey;
+
+	let mut tasks = Vec::new();
+	for _ in 0..16 {
+		let (store, req) = (store.clone(), keyspend(pk, &created.nonces[0]));
+		tasks.push(tokio::spawn(async move {
+			let answer = store.cosign(&pk, &owner(), &req).await;
+			(req, answer)
+		}));
+	}
+	let mut winners = Vec::new();
+	for task in tasks {
+		match task.await.unwrap() {
+			(req, Ok((sigs, _))) => winners.push((req, sigs)),
+			(_, Err(StoreError::Session(SessionError::Finished))) => {},
+			(_, Err(e)) => panic!("unexpected refusal: {}", e),
+		}
+	}
+	assert_eq!(winners.len(), 1, "one request was signed, the others found the key gone");
+	assert_eq!(store.status(&pk).await.unwrap().state, StateName::Signed);
+
+	// The same request in a race with itself is signed once and answered the same every time.
+	let (req, sigs) = winners.pop().unwrap();
+	let again = (0..8).map(|_| {
+		let (store, req) = (store.clone(), req.clone());
+		tokio::spawn(async move { store.cosign(&pk, &owner(), &req).await.unwrap().0 })
+	});
+	for task in again.collect::<Vec<_>>() {
+		assert_eq!(task.await.unwrap(), sigs);
+	}
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nonce_count_is_checked_before_the_session_limit() {
 	let (_pg, store) = store().await;
@@ -388,6 +426,61 @@ mod http {
 		assert_eq!(s, StatusCode::OK);
 		assert_eq!(st["state"], "created");
 		assert!(st["attestations"].is_null());
+	}
+
+	/// The whole ceremony over HTTP, as a coordinator runs it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn cosign_signs_replays_and_attests() {
+		let (_pg, store) = store().await;
+		let app = snot_cosignerd::api::router(store.clone());
+
+		let (s, created) = call(&app, "POST", "/api/v1/session", None).await;
+		assert_eq!(s, StatusCode::OK);
+		let created: snot_protocol::protocol::SessionCreated =
+			serde_json::from_value(created).unwrap();
+		let pk = created.session_pubkey;
+		let req = keyspend(pk, &created.nonces[0]);
+		let cosign = format!("/api/v1/session/{}/cosign", pk);
+		let body = serde_json::to_value(&req).unwrap();
+
+		let (s, answer) = call(&app, "POST", &cosign, Some(body.clone())).await;
+		assert_eq!(s, StatusCode::OK, "{}", answer);
+		let answer: snot_protocol::protocol::CosignResponse =
+			serde_json::from_value(answer).unwrap();
+		assert_eq!(answer.partial_sigs.len(), 1);
+
+		// The partial signature is ours, over the sighash of the request, with nonce 0.
+		let spec = &req.sigs[0];
+		let mut cache = KeyAggCache::new(&spec.pubkeys.iter().collect::<Vec<_>>());
+		apply_tweak(&mut cache, &spec.tweak).unwrap();
+		let msg = snot_protocol::sighash::compute(&req).unwrap()[0].sighash.0;
+		let session = MusigSession::new(&cache, spec.agg_nonce, &msg);
+		assert!(session.partial_verify(&cache, &answer.partial_sigs[0], &created.nonces[0], pk));
+
+		assert_eq!(answer.attestations.len(), 1);
+		assert!(answer.attestations[0].verify());
+		assert_eq!(answer.attestations[0].cosigner_pubkey, store.identity_pubkey());
+		assert_eq!(answer.attestations[0].taproot_output_key, cache.agg_pk());
+
+		let (s, again) = call(&app, "POST", &cosign, Some(body)).await;
+		assert_eq!(s, StatusCode::OK);
+		assert_eq!(again, serde_json::to_value(&answer).unwrap(), "the same request replays");
+		let other = serde_json::to_value(keyspend(pk, &created.nonces[0])).unwrap();
+		let (s, err) = call(&app, "POST", &cosign, Some(other)).await;
+		assert_eq!(s, StatusCode::CONFLICT, "the key signs once: {}", err);
+
+		let (s, st) = call(&app, "GET", &format!("/api/v1/session/{}", pk), None).await;
+		assert_eq!(s, StatusCode::OK);
+		assert_eq!(st["state"], "signed");
+		assert_eq!(st["attestations"][0], answer.attestations[0].to_string());
+
+		// Once the session is gone the attestations are still served, the signatures are not.
+		store.expire(Instant::now() + Duration::from_secs(120)).await;
+		let (s, st) = call(&app, "GET", &format!("/api/v1/session/{}", pk), None).await;
+		assert_eq!(s, StatusCode::OK);
+		assert_eq!(st["attestations"][0], answer.attestations[0].to_string());
+		let late = serde_json::to_value(&req).unwrap();
+		assert_eq!(call(&app, "POST", &cosign, Some(late)).await.0, StatusCode::NOT_FOUND);
 	}
 
 	/// Only a cosign request is large. Everything else is read up to a few kilobytes.

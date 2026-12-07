@@ -12,7 +12,7 @@ use snot_protocol::secp::{Keypair, PublicKey};
 
 use crate::auth::Coordinators;
 use crate::db::{Db, DbError};
-use crate::session::{Session, SessionError};
+use crate::session::{PreparedCosign, RequestDigest, Session, SessionError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -65,6 +65,20 @@ impl Default for Limits {
 /// How long storing the attestations of one session may take before it is left to the sweeper.
 const PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What a cosign answered.
+pub struct Cosigned {
+	pub partial_sigs: Vec<PartialSignature>,
+	pub attestations: Vec<SnotOutputKeyAttestation>,
+	/// This call signed, so the attestations are not stored yet. False for a repeated answer.
+	pub fresh: bool,
+}
+
+/// What is left to do with a session once the request was looked at.
+enum Work {
+	Sign(PreparedCosign),
+	Replay(RequestDigest),
+}
+
 /// The session, if it is there and `caller` opened it. Someone else's session is answered like
 /// one that does not exist: session keys are not secret, every signer of the aggregate sees
 /// them, so knowing one must not be enough to spend its one signature or to learn who opened it.
@@ -78,7 +92,8 @@ fn owned<S: std::borrow::Borrow<Session>>(
 	}
 }
 
-/// Sessions and keys live in memory behind one mutex that is never held across an await.
+/// Sessions and keys live in memory behind one mutex that is never held across an await, nor
+/// while a request is checked.
 /// Attestations go to postgres; a signed session stays in memory until that write succeeded and
 /// its lifetime is over, so the exact cosign request can be replayed meanwhile.
 pub struct Store {
@@ -179,24 +194,52 @@ impl Store {
 		caller: &PublicKey,
 		req: &CosignRequest,
 	) -> Result<(Vec<PartialSignature>, Vec<SnotOutputKeyAttestation>), StoreError> {
-		let (sigs, att, fresh) = {
+		let cosigned = self.cosign_blocking(pk, caller, req)?;
+		if cosigned.fresh {
+			self.persist(pk).await;
+		}
+		Ok((cosigned.partial_sigs, cosigned.attestations))
+	}
+
+	/// The part of [Store::cosign] that computes, for a caller that runs it off the async
+	/// threads and stores the attestations itself with [Store::persist] when `fresh`.
+	///
+	/// Checking a request costs time that grows with its size, seconds for the largest, so it
+	/// is done with the session lock released: the lock is held to look the session up, and
+	/// again to sign. Two requests racing for one session are both checked and one signs.
+	pub fn cosign_blocking(
+		&self,
+		pk: &PublicKey,
+		caller: &PublicKey,
+		req: &CosignRequest,
+	) -> Result<Cosigned, StoreError> {
+		let unsigned_nonces = {
 			let mut map = self.sessions.lock();
 			let s = owned(map.get_mut(pk), caller)?;
 			self.abort_if_expired(s);
-			let was_done = s.key_deleted();
-			let sigs = s.cosign(req, &self.identity)?;
-			if !was_done {
-				tracing::info!(session = %pk, sighashes = sigs.len(),
-					"cosigned, ephemeral key deleted",
-				);
-			}
-			let att = s.attestations().expect("signed").to_vec();
-			(sigs, att, !was_done)
+			s.unsigned_nonces()?
 		};
-		if fresh {
-			self.persist(pk).await;
+		let work = match unsigned_nonces {
+			Some(nb_nonces) => Work::Sign(PreparedCosign::new(pk, nb_nonces, req)?),
+			None => Work::Replay(RequestDigest::of(req)),
+		};
+
+		let mut map = self.sessions.lock();
+		let s = owned(map.get_mut(pk), caller)?;
+		// Again: checking a large request takes time, and the ttl may have run out in it.
+		self.abort_if_expired(s);
+		let was_done = s.key_deleted();
+		let partial_sigs = match work {
+			Work::Sign(prepared) => s.cosign_prepared(prepared, &self.identity)?,
+			Work::Replay(request) => s.replay(&request)?,
+		};
+		if !was_done {
+			tracing::info!(session = %pk, sighashes = partial_sigs.len(),
+				"cosigned, ephemeral key deleted",
+			);
 		}
-		Ok((sigs, att))
+		let attestations = s.attestations().expect("signed").to_vec();
+		Ok(Cosigned { partial_sigs, attestations, fresh: !was_done })
 	}
 
 	/// A session past its ttl gives up its key the moment it is asked to sign. The sweeper
@@ -211,8 +254,9 @@ impl Store {
 		}
 	}
 
-	/// Best effort: on failure the session stays in memory and the sweeper retries.
-	async fn persist(&self, pk: &PublicKey) {
+	/// Stores the attestations of a signed session. Best effort: on failure the session stays in
+	/// memory and the sweeper retries.
+	pub async fn persist(&self, pk: &PublicKey) {
 		let att = match self.sessions.lock().get(pk) {
 			Some(s) if !s.persisted => s.attestations().map(|a| a.to_vec()),
 			_ => None,

@@ -217,34 +217,67 @@ impl Session {
 		}
 	}
 
+	/// How many nonces a session that has not signed yet holds, `None` once it signed. What
+	/// [PreparedCosign::new] needs to know of a session, so it can run without the session.
+	pub fn unsigned_nonces(&self) -> Result<Option<usize>, SessionError> {
+		match &self.state {
+			State::Created { pubnonces, .. } => Ok(Some(pubnonces.len())),
+			State::Signed { .. } => Ok(None),
+			State::Aborted => Err(SessionError::Finished),
+			State::Poisoned => Err(SessionError::Poisoned),
+		}
+	}
+
 	/// Signs `sigs[i]` with nonce `i`, then deletes the key. Each entry names the whole signer
 	/// set, in which this session's key must appear exactly once, and the aggregate nonce.
+	///
+	/// Checks the request and signs in one go. A caller that shares the session with others
+	/// checks first with [PreparedCosign::new] and holds the session only for
+	/// [Session::cosign_prepared].
 	pub fn cosign(
 		&mut self,
 		req: &CosignRequest,
 		identity: &Keypair,
 	) -> Result<Vec<PartialSignature>, SessionError> {
+		match self.unsigned_nonces()? {
+			Some(nb_nonces) => {
+				let prepared = PreparedCosign::new(&self.pubkey, nb_nonces, req)?;
+				self.cosign_prepared(prepared, identity)
+			},
+			None => self.replay(&RequestDigest::of(req)),
+		}
+	}
+
+	/// Signs a request that was already checked, then deletes the key. A session that signed
+	/// meanwhile repeats its answer if it was to the same request and refuses otherwise.
+	/// Nothing here depends on the size of the request but one partial signature per sig and one
+	/// attestation per output key.
+	pub fn cosign_prepared(
+		&mut self,
+		prepared: PreparedCosign,
+		identity: &Keypair,
+	) -> Result<Vec<PartialSignature>, SessionError> {
 		match std::mem::replace(&mut self.state, State::Poisoned) {
 			State::Created { mut secrets, pubnonces } => {
-				let prepared = match prepare_cosign(&secrets.key.public_key(), &pubnonces, req) {
-					Ok(p) => p,
-					Err(e) => {
-						self.state = State::Created { secrets, pubnonces };
-						return Err(e);
-					},
-				};
-				let mut sigs = Vec::with_capacity(prepared.len());
-				let mut output_keys = Vec::with_capacity(prepared.len());
+				// Checked against another session: nothing is signed and this one stays open.
+				if prepared.session != self.pubkey || prepared.sigs.len() > secrets.nonces.len() {
+					self.state = State::Created { secrets, pubnonces };
+					return Err(SessionError::InvalidCosign(
+						"request was prepared for another session".into(),
+					));
+				}
+				let mut sigs = Vec::with_capacity(prepared.sigs.len());
+				let mut output_keys = Vec::with_capacity(prepared.sigs.len());
 				let Secrets { key, nonces } = &mut *secrets;
 				let nonces = nonces.iter_mut();
-				for ((s, cache, aggnonce), secnonce) in prepared.into_iter().zip(nonces) {
+				for ((s, cache, aggnonce), secnonce) in prepared.sigs.into_iter().zip(nonces) {
 					let session = MusigSession::new(&cache, aggnonce, &s.sighash.0);
 					sigs.push(session.partial_sign(take_nonce(secnonce), key, &cache));
 					output_keys.push(cache.agg_pk());
 				}
 				drop(secrets);
 				let signed = Signed {
-					request: RequestDigest::of(req),
+					request: prepared.request,
 					partial_sigs: sigs.clone(),
 					attestations: SnotOutputKeyAttestation::sign_all(identity, &output_keys),
 				};
@@ -253,7 +286,7 @@ impl Session {
 			},
 			state @ State::Signed { .. } => {
 				let ret = match &state {
-					State::Signed { signed, .. } => signed.replay(&RequestDigest::of(req)),
+					State::Signed { signed, .. } => signed.replay(&prepared.request),
 					_ => unreachable!(),
 				};
 				self.state = state;
@@ -264,6 +297,16 @@ impl Session {
 				Err(SessionError::Finished)
 			},
 			State::Poisoned => Err(SessionError::Poisoned),
+		}
+	}
+
+	/// The answer a signed session gave, if `request` is the one it answered.
+	pub fn replay(&self, request: &RequestDigest) -> Result<Vec<PartialSignature>, SessionError> {
+		match &self.state {
+			State::Signed { signed } => signed.replay(request),
+			State::Poisoned => Err(SessionError::Poisoned),
+			// A session that has not signed has no answer to repeat.
+			State::Created { .. } | State::Aborted => Err(SessionError::Finished),
 		}
 	}
 
@@ -284,45 +327,58 @@ impl Session {
 
 type Prepared = (Signable, KeyAggCache, AggregatedNonce);
 
-// The session returned `nonces`. The cosign request uses `nonces[i]` for `sigs[i]`.
-// For every i in 0..sigs.len() we require:
-//   1. sigs.len() <= nonces.len(); unused nonces at the tail are never signed with
-//   2. exactly one j with sigs[i].pubkeys[j] == ephemeral_key
-// and then sign sighash i with secret nonce i against sigs[i].agg_nonce. Whether that
-// aggregate contains nonce i is not checkable; if it doesn't, the signature won't verify.
-fn prepare_cosign(
-	me: &PublicKey,
-	pubnonces: &[PublicNonce],
-	req: &CosignRequest,
-) -> Result<Vec<Prepared>, SessionError> {
-	let signables = sighash::compute(req)?;
-	// 1.
-	if signables.len() > pubnonces.len() {
-		return Err(SessionError::InvalidCosign(format!(
-			"{} sigs requested but the session has {} nonces",
-			signables.len(),
-			pubnonces.len(),
-		)));
-	}
-	let mut out = Vec::with_capacity(req.sigs.len());
-	for (i, (spec, s)) in req.sigs.iter().zip(signables).enumerate() {
-		// 2.
-		match spec.pubkeys.iter().filter(|pk| *pk == me).count() {
-			1 => {},
-			0 => return Err(SessionError::InvalidCosign(
-				format!("sig {}: our pubkey missing", i),
-			)),
-			_ => return Err(SessionError::InvalidCosign(
-				format!("sig {}: our pubkey listed twice", i),
-			)),
+/// A cosign request checked against one session and ready to be signed: the sighash and the
+/// aggregate key of every sig. Working these out is nearly all of the cost of a cosign, grows
+/// with the size of the request and needs no secret, so it is done before the session is
+/// touched. Only [PreparedCosign::new] makes one, which is what lets
+/// [Session::cosign_prepared] sign without looking at the request again.
+pub struct PreparedCosign {
+	session: PublicKey,
+	request: RequestDigest,
+	sigs: Vec<Prepared>,
+}
+
+impl PreparedCosign {
+	/// `session` is the session's ephemeral key and `nb_nonces` how many nonces it returned.
+	/// The cosign request uses nonce `i` for `sigs[i]`. For every i in 0..sigs.len() we require:
+	///   1. sigs.len() <= nb_nonces; unused nonces at the tail are never signed with
+	///   2. exactly one j with sigs[i].pubkeys[j] == session
+	/// and then sign sighash i with secret nonce i against sigs[i].agg_nonce. Whether that
+	/// aggregate contains nonce i is not checkable; if it doesn't, the signature won't verify.
+	pub fn new(
+		session: &PublicKey,
+		nb_nonces: usize,
+		req: &CosignRequest,
+	) -> Result<PreparedCosign, SessionError> {
+		// 1., before anything that costs.
+		if req.sigs.len() > nb_nonces {
+			return Err(SessionError::InvalidCosign(format!(
+				"{} sigs requested but the session has {} nonces",
+				req.sigs.len(),
+				nb_nonces,
+			)));
 		}
-		let keys = spec.pubkeys.iter().collect::<Vec<_>>();
-		let mut cache = KeyAggCache::new(&keys);
-		apply_tweak(&mut cache, &s.tweak)
-			.map_err(|e| SessionError::InvalidCosign(format!("sig {}: {}", i, e)))?;
-		out.push((s, cache, spec.agg_nonce));
+		let signables = sighash::compute(req)?;
+		let mut sigs = Vec::with_capacity(req.sigs.len());
+		for (i, (spec, s)) in req.sigs.iter().zip(signables).enumerate() {
+			// 2.
+			match spec.pubkeys.iter().filter(|pk| *pk == session).count() {
+				1 => {},
+				0 => return Err(SessionError::InvalidCosign(
+					format!("sig {}: our pubkey missing", i),
+				)),
+				_ => return Err(SessionError::InvalidCosign(
+					format!("sig {}: our pubkey listed twice", i),
+				)),
+			}
+			let keys = spec.pubkeys.iter().collect::<Vec<_>>();
+			let mut cache = KeyAggCache::new(&keys);
+			apply_tweak(&mut cache, &s.tweak)
+				.map_err(|e| SessionError::InvalidCosign(format!("sig {}: {}", i, e)))?;
+			sigs.push((s, cache, spec.agg_nonce));
+		}
+		Ok(PreparedCosign { session: *session, request: RequestDigest::of(req), sigs })
 	}
-	Ok(out)
 }
 
 #[cfg(test)]
@@ -488,6 +544,62 @@ mod test {
 
 		assert_eq!(s.state_name(), StateName::Created);
 		assert!(s.cosign(&req, &identity()).is_ok(), "the session still signs a good request");
+	}
+
+	/// Requests are checked before the session is locked, so two can be ready for one session.
+	/// Whichever comes first signs; the key is gone for the other.
+	#[test]
+	fn two_prepared_requests_sign_once() {
+		let mut s = Session::new(2, 1024, owner()).unwrap();
+		let nonces = s.unsigned_nonces().unwrap().unwrap();
+		let (first, second) = (request(&s, [0, 1]), request(&s, [0, 1]));
+		let prepare = |req| PreparedCosign::new(&s.pubkey(), nonces, req).unwrap();
+		let (a, b, a_again) = (prepare(&first), prepare(&second), prepare(&first));
+
+		let sigs = s.cosign_prepared(a, &identity()).unwrap();
+		assert_eq!(s.unsigned_nonces().unwrap(), None);
+		assert!(matches!(s.cosign_prepared(b, &identity()), Err(SessionError::Finished)));
+		assert_eq!(s.cosign_prepared(a_again, &identity()).unwrap(), sigs, "the same one replays");
+		assert_eq!(s.replay(&RequestDigest::of(&first)).unwrap(), sigs);
+		assert!(matches!(s.replay(&RequestDigest::of(&second)), Err(SessionError::Finished)));
+		assert_eq!(s.signed().unwrap().partial_sigs, sigs, "the refused request changed nothing");
+	}
+
+	#[test]
+	fn a_request_prepared_for_another_session_is_not_signed() {
+		let mut ours = Session::new(2, 1024, owner()).unwrap();
+		let theirs = Session::new(2, 1024, owner()).unwrap();
+		let for_theirs =
+			PreparedCosign::new(&theirs.pubkey(), 2, &request(&theirs, [0, 1])).unwrap();
+		assert!(matches!(
+			ours.cosign_prepared(for_theirs, &identity()),
+			Err(SessionError::InvalidCosign(_))
+		));
+		assert_eq!(ours.state_name(), StateName::Created);
+
+		// Prepared for the same key, but for more nonces than the session has.
+		let key = || Keypair::from_secret_bytes([5u8; 32]).unwrap();
+		let mut small = Session::from_keypair(key(), 1, 1024, owner()).unwrap();
+		let wide = Session::from_keypair(key(), 2, 1024, owner()).unwrap();
+		let two = PreparedCosign::new(&wide.pubkey(), 2, &request(&wide, [0, 1])).unwrap();
+		assert!(matches!(
+			small.cosign_prepared(two, &identity()),
+			Err(SessionError::InvalidCosign(_))
+		));
+		assert_eq!(small.state_name(), StateName::Created);
+
+		assert!(ours.cosign(&request(&ours, [0, 1]), &identity()).is_ok(), "still signs its own");
+	}
+
+	#[test]
+	fn a_session_that_did_not_sign_has_nothing_to_replay() {
+		let mut s = Session::new(1, 1024, owner()).unwrap();
+		let digest = RequestDigest::of(&request(&s, [0, 0]));
+		assert!(matches!(s.replay(&digest), Err(SessionError::Finished)));
+		assert_eq!(s.state_name(), StateName::Created, "asking changes nothing");
+		s.abort();
+		assert!(matches!(s.replay(&digest), Err(SessionError::Finished)));
+		assert!(matches!(s.unsigned_nonces(), Err(SessionError::Finished)));
 	}
 
 	#[test]

@@ -12,7 +12,7 @@ use snot_protocol::protocol::{
 };
 use snot_protocol::secp::PublicKey;
 
-use crate::store::Store;
+use crate::store::{Cosigned, Store};
 
 use super::Json;
 use super::error::Error;
@@ -154,11 +154,29 @@ pub(super) async fn cosign(
 	store.check_cosign(&pk, &header.coordinator_pubkey)?;
 	let body = Bytes::from_request(request, &store).await?;
 	let path = format!("/api/v1/session/{}/cosign", session_pubkey);
-	let caller = store.coordinators().authenticate(&header, &store.domain, "POST", &path, &body)?;
-	let req: CosignRequest = serde_json::from_slice(&body)
-		.map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?;
-	let (partial_sigs, attestations) = store.cosign(&pk, &caller, &req).await?;
-	Ok(Json(CosignResponse { partial_sigs, attestations }))
+	// Hashing, parsing and checking megabytes takes far longer than an async thread should be
+	// kept, and a few such requests at once would keep all of them.
+	let worker = store.clone();
+	let cosigned = tokio::task::spawn_blocking(move || -> Result<Cosigned, Error> {
+		let caller =
+			worker.coordinators().authenticate(&header, &worker.domain, "POST", &path, &body)?;
+		let req: CosignRequest = serde_json::from_slice(&body)
+			.map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?;
+		drop(body);
+		Ok(worker.cosign_blocking(&pk, &caller, &req)?)
+	})
+	.await
+	.map_err(|e| {
+		tracing::error!(session = %pk, "cosign did not finish: {}", e);
+		Error(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+	})??;
+	if cosigned.fresh {
+		store.persist(&pk).await;
+	}
+	Ok(Json(CosignResponse {
+		partial_sigs: cosigned.partial_sigs,
+		attestations: cosigned.attestations,
+	}))
 }
 
 #[utoipa::path(
