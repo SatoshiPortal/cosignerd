@@ -260,9 +260,22 @@ impl Session {
 		self.signed().map(|s| s.attestations.as_slice())
 	}
 
+	/// The public nonces of a session that has not signed. None once [Session::take_nonces]
+	/// took them.
 	pub fn nonces(&self) -> Result<&[PublicNonce], SessionError> {
 		match &self.state {
 			State::Created { pubnonces, .. } => Ok(pubnonces),
+			State::Signing | State::Signed { .. } | State::Aborted => Err(SessionError::Finished),
+			State::Poisoned => Err(SessionError::Poisoned),
+		}
+	}
+
+	/// The public nonces, for the answer to whoever opened the session, and out of the session.
+	/// It has no use for them after that, and they take as much memory as the secret ones: 132
+	/// bytes each, which is 2.9 MB for the 21845 a session has at most by default.
+	pub fn take_nonces(&mut self) -> Result<Vec<PublicNonce>, SessionError> {
+		match &mut self.state {
+			State::Created { pubnonces, .. } => Ok(std::mem::take(pubnonces)),
 			State::Signing | State::Signed { .. } | State::Aborted => Err(SessionError::Finished),
 			State::Poisoned => Err(SessionError::Poisoned),
 		}
@@ -273,7 +286,7 @@ impl Session {
 	/// [PreparedCosign::new] needs to know of a session, so it can run without the session.
 	pub fn unsigned_nonces(&self) -> Result<Option<usize>, SessionError> {
 		match &self.state {
-			State::Created { pubnonces, .. } => Ok(Some(pubnonces.len())),
+			State::Created { secrets, .. } => Ok(Some(secrets.nonces.len())),
 			State::Signing | State::Signed { .. } => Ok(None),
 			State::Aborted => Err(SessionError::Finished),
 			State::Poisoned => Err(SessionError::Poisoned),
@@ -751,6 +764,20 @@ mod test {
 		let mut open = Session::new(1, 1024, owner()).unwrap();
 		open.signing_lost();
 		assert_eq!(open.state_name(), StateName::Created, "only a session that is signing");
+	}
+
+	/// A session is held in memory for up to its ttl, and the public nonces are half of it.
+	#[test]
+	fn the_public_nonces_leave_with_the_answer() {
+		let mut s = Session::new(2, 1024, owner()).unwrap();
+		let req = request(&s, [0, 1]);
+		let nonces = s.nonces().unwrap().to_vec();
+		assert_eq!(s.take_nonces().unwrap(), nonces);
+		assert!(s.nonces().unwrap().is_empty());
+		assert!(s.take_nonces().unwrap().is_empty());
+		assert_eq!(s.unsigned_nonces().unwrap(), Some(2), "it still knows how many it has");
+		assert!(s.cosign(&req, &identity()).is_ok(), "and signs with them");
+		assert!(matches!(s.take_nonces(), Err(SessionError::Finished)));
 	}
 
 	#[test]

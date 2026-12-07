@@ -31,7 +31,7 @@ pub enum StoreError {
 pub struct Limits {
 	pub session_ttl: Duration,
 	pub max_sessions: usize,
-	/// Every nonce is a secret held in memory until the session ends.
+	/// Every nonce is a secret of 132 bytes held in memory until the session ends.
 	pub max_nonces: usize,
 	/// Every sig of a cosign request carries its signer set and the prevouts of its transaction.
 	pub max_cosign_body_bytes: usize,
@@ -219,8 +219,10 @@ impl Store {
 		if self.sessions.lock().len() >= self.limits.max_sessions {
 			return Err(StoreError::Full);
 		}
-		let s = Session::new(nb_nonces, self.limits.max_nonces, owner)?;
-		let created = SessionCreated { session_pubkey: s.pubkey(), nonces: s.nonces()?.to_vec() };
+		let mut s = Session::new(nb_nonces, self.limits.max_nonces, owner)?;
+		// The caller gets the public nonces and the session keeps none: half the memory of a
+		// session that waits to sign.
+		let created = SessionCreated { session_pubkey: s.pubkey(), nonces: s.take_nonces()? };
 		let mut map = self.sessions.lock();
 		if map.len() >= self.limits.max_sessions {
 			return Err(StoreError::Full);
