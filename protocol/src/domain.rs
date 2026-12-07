@@ -15,6 +15,9 @@ pub struct InvalidDomain(pub String);
 ///
 /// Port 443, the https default, is dropped, as a URL drops it: a coordinator signs the host and
 /// port of the URL it calls.
+///
+/// An IPv4 address has one spelling too, four decimal numbers. A URL parser reads `127.1`,
+/// `2130706433` and `0x7f.0.0.1` as `127.0.0.1`, so those would be four names for one host.
 pub fn normalize(domain: &str) -> Result<String, InvalidDomain> {
 	let invalid = || InvalidDomain(domain.into());
 	let d = domain.trim().to_ascii_lowercase();
@@ -40,6 +43,13 @@ pub fn normalize(domain: &str) -> Result<String, InvalidDomain> {
 	if !ok {
 		return Err(invalid());
 	}
+	// What a URL parser takes for a number in the last label makes the whole host an address.
+	let last = host.rsplit('.').next().unwrap_or(host);
+	let number = last.chars().all(|c| c.is_ascii_digit())
+		|| last.strip_prefix("0x").is_some_and(|hex| hex.chars().all(|c| c.is_ascii_hexdigit()));
+	if number && host.parse::<std::net::Ipv4Addr>().is_err() {
+		return Err(invalid());
+	}
 	Ok(match port {
 		Some(443) | None => host.to_owned(),
 		Some(p) => format!("{}:{}", host, p),
@@ -58,6 +68,9 @@ mod test {
 		assert_eq!(normalize("Example.com:443").unwrap(), "example.com");
 		assert_eq!(normalize("example.com:0443").unwrap(), "example.com");
 		assert_eq!(normalize("xn--bcher-kva.example").unwrap(), "xn--bcher-kva.example");
+		assert_eq!(normalize("123.example").unwrap(), "123.example");
+		assert_eq!(normalize("0x1f.example:8").unwrap(), "0x1f.example:8");
+		assert_eq!(normalize("1.1.1.1").unwrap(), "1.1.1.1");
 		let already = normalize("a-b.example:1").unwrap();
 		assert_eq!(normalize(&already).unwrap(), already, "normalising twice changes nothing");
 	}
@@ -92,6 +105,20 @@ mod test {
 			"example.com:65536",
 			"example.com:99999999999999999999",
 			"a:b:443",
+			// Other spellings of an address, and what only looks like one.
+			"127.1",
+			"2130706433",
+			"017700000001",
+			"0x7f.0.0.1",
+			"0x7f000001",
+			"127.0.0.01",
+			"1.2.3",
+			"1.2.3.4.5",
+			"256.1.1.1",
+			"example.123",
+			"example.0x1f",
+			"example.0x",
+			"127.1:443",
 		] {
 			assert_eq!(normalize(bad), Err(InvalidDomain(bad.into())), "{:?}", bad);
 		}
