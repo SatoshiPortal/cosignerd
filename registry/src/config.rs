@@ -23,7 +23,8 @@ pub struct Config {
 	/// How often the registry checks every cosigner.
 	#[serde(with = "duration")]
 	pub health_check_interval: Duration,
-	/// A cosigner that has not passed a check for this long is removed.
+	/// A cosigner seen failing its checks for this long is removed. Time in which the registry
+	/// was stopped, or in which no cosigner passed a check, does not count.
 	#[serde(with = "duration")]
 	pub max_unhealthy_duration: Duration,
 }

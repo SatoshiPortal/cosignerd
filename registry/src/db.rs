@@ -3,6 +3,7 @@ use std::time::Duration;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
+use diesel::sql_types::{Nullable, Timestamptz};
 use diesel::upsert::excluded;
 use diesel_async::pooled_connection::bb8::{Pool, PooledConnection};
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
@@ -14,6 +15,11 @@ use crate::schema::cosigners;
 use crate::{Cosigner, CosignerPage, CosignerQuery};
 
 refinery::embed_migrations!("migrations");
+
+diesel::define_sql_function! {
+	/// The earlier of two dates.
+	fn least(a: Nullable<Timestamptz>, b: Nullable<Timestamptz>) -> Nullable<Timestamptz>;
+}
 
 /// How long a request waits for a connection. The pool's own default is 30 seconds, which
 /// every request would hang for while the database is down.
@@ -48,6 +54,7 @@ struct Row {
 	healthy: Option<bool>,
 	checked_at: Option<DateTime<Utc>>,
 	healthy_at: DateTime<Utc>,
+	unhealthy_since: Option<DateTime<Utc>>,
 }
 
 impl TryFrom<Row> for Cosigner {
@@ -111,6 +118,7 @@ impl Db {
 			healthy: Some(true),
 			checked_at: Some(now),
 			healthy_at: now,
+			unhealthy_since: None,
 		};
 		let stored: Row = diesel::insert_into(dsl::cosigners)
 			.values(&row)
@@ -122,6 +130,7 @@ impl Db {
 				dsl::healthy.eq(excluded(dsl::healthy)),
 				dsl::checked_at.eq(excluded(dsl::checked_at)),
 				dsl::healthy_at.eq(excluded(dsl::healthy_at)),
+				dsl::unhealthy_since.eq(excluded(dsl::unhealthy_since)),
 			))
 			.returning(Row::as_returning())
 			.get_result(&mut self.conn().await?)
@@ -211,6 +220,7 @@ impl Db {
 				dsl::healthy.eq(Some(true)),
 				dsl::checked_at.eq(Some(now)),
 				dsl::healthy_at.eq(now),
+				dsl::unhealthy_since.eq(None::<DateTime<Utc>>),
 			))
 			.execute(&mut self.conn().await?)
 			.await?;
@@ -229,14 +239,50 @@ impl Db {
 		Ok(())
 	}
 
-	/// Deletes every cosigner whose last passing check is before `cutoff`, returning their
-	/// pubkeys and domains.
+	/// The last check a cosigner passed, a registration being one: the last time this registry
+	/// is known to have reached any. `None` without cosigners.
+	pub async fn last_passing_check(&self) -> Result<Option<DateTime<Utc>>, DbError> {
+		use cosigners::dsl;
+		Ok(dsl::cosigners
+			.select(diesel::dsl::max(dsl::healthy_at))
+			.get_result(&mut self.conn().await?)
+			.await?)
+	}
+
+	/// Every cosigner that fails and was not failing before is failing since `since`.
+	pub async fn start_unhealthy(&self, since: DateTime<Utc>) -> Result<(), DbError> {
+		use cosigners::dsl;
+		let failing = dsl::healthy.eq(false).and(dsl::unhealthy_since.is_null());
+		diesel::update(dsl::cosigners.filter(failing))
+			.set(dsl::unhealthy_since.eq(Some(since)))
+			.execute(&mut self.conn().await?)
+			.await?;
+		Ok(())
+	}
+
+	/// Takes `unseen` off the time every failing cosigner has been failing for, for a time in
+	/// which the registry could not tell. Nobody is failing since later than `now`.
+	pub async fn forgive(
+		&self,
+		unseen: chrono::Duration,
+		now: DateTime<Utc>,
+	) -> Result<(), DbError> {
+		use cosigners::dsl;
+		diesel::update(dsl::cosigners.filter(dsl::unhealthy_since.is_not_null()))
+			.set(dsl::unhealthy_since.eq(least(dsl::unhealthy_since + unseen, now)))
+			.execute(&mut self.conn().await?)
+			.await?;
+		Ok(())
+	}
+
+	/// Deletes every cosigner that is failing since before `cutoff`, returning their pubkeys
+	/// and domains.
 	pub async fn prune_unhealthy(
 		&self,
 		cutoff: DateTime<Utc>,
 	) -> Result<Vec<(String, String)>, DbError> {
 		use cosigners::dsl;
-		Ok(diesel::delete(dsl::cosigners.filter(dsl::healthy_at.lt(cutoff)))
+		Ok(diesel::delete(dsl::cosigners.filter(dsl::unhealthy_since.lt(cutoff)))
 			.returning((dsl::pubkey, dsl::domain))
 			.get_results(&mut self.conn().await?)
 			.await?)

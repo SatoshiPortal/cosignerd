@@ -8,5 +8,6 @@ database_url = "postgres://snot:secret@localhost/snot_registry"
 
 # How often every cosigner is checked: well-known file, challenge and info.
 #health_check_interval = "60s"
-# A cosigner that has not passed a check for this long is removed.
+# A cosigner seen failing its checks for this long is removed. Time in which the registry
+# was stopped, or in which no cosigner passed a check, does not count.
 #max_unhealthy_duration = "7d"

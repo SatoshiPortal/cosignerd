@@ -31,9 +31,10 @@ the domain, the second control of the key.
 
 The registry repeats both checks for every cosigner on a schedule, checks that \
 `https://<domain>/api/v1/info` still names the key, and records the result in `healthy` and \
-`checked_at`. A cosigner that has not passed a check for the registry's `max_unhealthy_duration` \
-(default 7 days) is removed. Clients read the list; they never need to contact a cosigner to \
-learn its status.";
+`checked_at`. A cosigner the registry has seen failing for its `max_unhealthy_duration` (default \
+7 days) is removed. Time in which the registry was stopped, or in which no cosigner passed a \
+check, does not count: the registry cannot tell an outage of its own from one of theirs. Clients \
+read the list; they never need to contact a cosigner to learn its status.";
 
 #[derive(OpenApi)]
 #[openapi(

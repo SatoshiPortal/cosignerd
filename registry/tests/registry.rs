@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use reqwest::StatusCode;
@@ -11,6 +13,7 @@ use snot_cosignerd::store::{Limits, Store};
 use snot_protocol::secp::Keypair;
 use snot_registry::api::{router, Registry};
 use snot_registry::db::Db;
+use snot_registry::health::{check_all, Watch};
 use snot_registry::verify::Verifier;
 use snot_registry::{AttestationVerdict, Cosigner, CosignerPage, RegisterRequest};
 
@@ -319,7 +322,8 @@ async fn health_job_marks_live_and_dead_cosigners() {
 	);
 
 	let day = Duration::from_secs(24 * 60 * 60);
-	let (total, healthy) = snot_registry::health::check_all(&reg, day).await.unwrap();
+	let mut watch = Watch::default();
+	let (total, healthy) = check_all(&reg, day, &mut watch).await.unwrap();
 	assert_eq!((total, healthy), (2, 1));
 	for c in db.all().await.unwrap() {
 		assert_eq!(c.healthy, Some(c.domain == live_domain), "{}", c.domain);
@@ -327,10 +331,231 @@ async fn health_job_marks_live_and_dead_cosigners() {
 	}
 
 	// The cutoff is taken when the pass starts, so a cosigner that passes during it stays.
-	let (total, healthy) = snot_registry::health::check_all(&reg, Duration::ZERO).await.unwrap();
+	let (total, healthy) = check_all(&reg, Duration::ZERO, &mut watch).await.unwrap();
 	assert_eq!((total, healthy), (2, 1));
 	let left = db.all().await.unwrap().into_iter().map(|c| c.pubkey).collect::<Vec<_>>();
 	assert_eq!(left, vec![live_pk], "the dead cosigner is removed");
+}
+
+const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// A registry with its database, and no API: the health job is called by the test.
+async fn watched(pg: &TempPg) -> (Db, Registry) {
+	let db = Db::connect(&pg.url).await.expect("connect and migrate");
+	(db.clone(), Registry { db, verifier: Verifier::new(true) })
+}
+
+/// A cosigner as `domain_for_store` makes one, that fails its checks while the switch is set.
+async fn domain_with_switch(
+	pg: &TempPg,
+	seed: u8,
+) -> (String, snot_protocol::secp::PublicKey, Arc<AtomicBool>) {
+	let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = probe.local_addr().unwrap();
+	drop(probe);
+	let s = store(pg, seed, &addr.to_string()).await;
+	let pk = s.identity_pubkey();
+	let down = Arc::new(AtomicBool::new(false));
+	let switch = down.clone();
+	let app = Router::new().fallback_service(snot_cosignerd::api::router(s)).route(
+		"/.well-known/snot",
+		get(move || async move {
+			if switch.load(Ordering::SeqCst) {
+				return StatusCode::SERVICE_UNAVAILABLE.into_response();
+			}
+			Json(serde_json::json!({ "domain": addr.to_string(), "cosigner_pubkey": pk }))
+				.into_response()
+		}),
+	);
+	let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+	tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	(addr.to_string(), pk, down)
+}
+
+/// A cosigner nobody answers for, registered all the same.
+async fn dead_cosigner(pg: &TempPg, db: &Db, seed: u8) -> snot_protocol::secp::PublicKey {
+	let pubkey = store(pg, seed, "dead").await.identity_pubkey();
+	let domain = "127.0.0.1:1".to_string();
+	db.upsert(&snot_registry::db::NewCosigner { pubkey, domain }).await.unwrap();
+	pubkey
+}
+
+/// As if `days` had gone by: every date the registry keeps of a cosigner is that much older.
+/// Only the database ages. A `Watch` holds a date while no cosigner passes, so this is for
+/// after a pass in which one passed, or before a new `Watch`.
+async fn days_pass(pg: &TempPg, days: u32) {
+	let (client, connection) =
+		tokio_postgres::connect(&pg.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(connection);
+	let older = |column: &str| format!("{column} = {column} - interval '{days} days'");
+	let dates = ["registered_at", "updated_at", "checked_at", "healthy_at", "unhealthy_since"];
+	let set = dates.map(older).join(", ");
+	client.batch_execute(&format!("UPDATE cosigners SET {set}")).await.unwrap();
+}
+
+async fn listed(db: &Db) -> Vec<snot_protocol::secp::PublicKey> {
+	db.all().await.unwrap().into_iter().map(|c| c.pubkey).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cosigner_is_removed_for_the_time_it_was_seen_failing() {
+	let pg = TempPg::start();
+	let (db, reg) = watched(&pg).await;
+	let (live_domain, live) = domain_for_store(&pg, 41).await;
+	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
+	let dead = dead_cosigner(&pg, &db, 42).await;
+	let mut watch = Watch::default();
+
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	days_pass(&pg, 6).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	assert!(listed(&db).await.contains(&dead), "six days are not a week");
+
+	days_pass(&pg, 2).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	assert_eq!(listed(&db).await, vec![live]);
+}
+
+/// A registry that was stopped for longer than `max_unhealthy_duration`, or restored from a
+/// backup that old, knows nothing of that time. It removed every cosigner that failed the one
+/// check it ran when it came back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_a_registry_was_stopped_counts_against_nobody() {
+	let pg = TempPg::start();
+	let (db, reg) = watched(&pg).await;
+	let (live_domain, live) = domain_for_store(&pg, 43).await;
+	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
+	let (late_domain, late, late_is_down) = domain_with_switch(&pg, 44).await;
+	db.upsert(&snot_registry::db::NewCosigner { pubkey: late, domain: late_domain }).await.unwrap();
+	let dead = dead_cosigner(&pg, &db, 45).await;
+
+	// The registry sees one cosigner fail for a day, and is stopped.
+	let mut watch = Watch::default();
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
+	days_pass(&pg, 1).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
+
+	// Eight days later it is started, at a moment another cosigner does not answer.
+	days_pass(&pg, 8).await;
+	late_is_down.store(true, Ordering::SeqCst);
+	let mut watch = Watch::default();
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 1));
+	let all = listed(&db).await;
+	assert!(all.contains(&late), "one failed check after eight days of not looking");
+	assert!(all.contains(&dead), "seen failing for a day");
+	late_is_down.store(false, Ordering::SeqCst);
+
+	// The day it was seen failing before still counts: six more make a week.
+	days_pass(&pg, 5).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
+	assert!(listed(&db).await.contains(&dead), "six days seen failing");
+	days_pass(&pg, 2).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
+	let all = listed(&db).await;
+	assert!(!all.contains(&dead) && all.contains(&live) && all.contains(&late), "{:?}", all);
+}
+
+/// A registry without a route out sees every check fail. It removed every cosigner there was
+/// once that had lasted for `max_unhealthy_duration`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registry_that_reaches_nobody_removes_nobody() {
+	let pg = TempPg::start();
+	let (db, reg) = watched(&pg).await;
+	let (live_domain, live, live_is_down) = domain_with_switch(&pg, 46).await;
+	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
+	let dead = dead_cosigner(&pg, &db, 47).await;
+	let mut watch = Watch::default();
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+
+	// Eight days in which nobody passed, as far as this registry can tell.
+	days_pass(&pg, 8).await;
+	live_is_down.store(true, Ordering::SeqCst);
+	for _ in 0..2 {
+		assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 0));
+		assert_eq!(listed(&db).await.len(), 2, "nothing is removed while nobody passes");
+	}
+	for c in db.all().await.unwrap() {
+		assert_eq!(c.healthy, Some(false), "what it saw is still what it lists");
+	}
+
+	// It sees again. The cosigner that was failing before is not removed for those days.
+	live_is_down.store(false, Ordering::SeqCst);
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	assert!(listed(&db).await.contains(&dead));
+
+	// From here its days count again.
+	days_pass(&pg, 6).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	assert!(listed(&db).await.contains(&dead), "six days seen failing");
+	days_pass(&pg, 2).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	assert_eq!(listed(&db).await, vec![live]);
+}
+
+/// A registry that is restarted while it reaches nobody finds the same time unseen that it
+/// had dealt with before it stopped. A cosigner is not failing since a time yet to come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_unseen_is_taken_off_once() {
+	let pg = TempPg::start();
+	let (db, reg) = watched(&pg).await;
+	let (live_domain, live, live_is_down) = domain_with_switch(&pg, 51).await;
+	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
+	let dead = dead_cosigner(&pg, &db, 52).await;
+	let mut watch = Watch::default();
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+
+	// Eight days of reaching nobody, and a restart in that state.
+	days_pass(&pg, 8).await;
+	live_is_down.store(true, Ordering::SeqCst);
+	for _ in 0..2 {
+		assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 0));
+	}
+	let mut watch = Watch::default();
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 0));
+
+	// It sees again, and from here a week of failing is a week.
+	live_is_down.store(false, Ordering::SeqCst);
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	days_pass(&pg, 6).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	assert!(listed(&db).await.contains(&dead), "six days seen failing");
+	days_pass(&pg, 2).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
+	assert_eq!(listed(&db).await, vec![live]);
+}
+
+/// A check that passes ends what a cosigner was failing for, and a registration is such a
+/// check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_passes_ends_the_failing() {
+	let pg = TempPg::start();
+	let (db, reg) = watched(&pg).await;
+	let (live_domain, live) = domain_for_store(&pg, 48).await;
+	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
+	let (flaky_domain, flaky, flaky_is_down) = domain_with_switch(&pg, 49).await;
+	let domain = flaky_domain;
+	db.upsert(&snot_registry::db::NewCosigner { pubkey: flaky, domain }).await.unwrap();
+	let dead = dead_cosigner(&pg, &db, 50).await;
+
+	// Two cosigners fail for six days.
+	flaky_is_down.store(true, Ordering::SeqCst);
+	let mut watch = Watch::default();
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 1));
+	days_pass(&pg, 6).await;
+
+	// One passes a check of the job. The other is inserted as a registration that passed
+	// would insert it.
+	flaky_is_down.store(false, Ordering::SeqCst);
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
+	let domain = "127.0.0.1:1".to_string();
+	db.upsert(&snot_registry::db::NewCosigner { pubkey: dead, domain }).await.unwrap();
+
+	// Both fail again, and two days later neither has failed for eight.
+	flaky_is_down.store(true, Ordering::SeqCst);
+	days_pass(&pg, 2).await;
+	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 1));
+	let all = listed(&db).await;
+	assert!(all.contains(&flaky) && all.contains(&dead), "{:?}", all);
 }
 
 /// A domain answers with whatever its owner likes. The registry reads a bounded part of it.

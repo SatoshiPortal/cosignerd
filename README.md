@@ -36,8 +36,10 @@ part in the signing ceremony with them.
 willing to cosign. Every cosigner is tied to a domain name: it serves
 `https://<domain>/.well-known/snot`, which names its key, and the registry
 checks that file before it lists the cosigner and keeps checking it after,
-together with a challenge to the cosigner itself. A cosigner that fails its
-checks for `max_unhealthy_duration` (default 7 days) is dropped from the list.
+together with a challenge to the cosigner itself. A cosigner the registry has
+seen failing its checks for `max_unhealthy_duration` (default 7 days) is
+dropped from the list. Time in which the registry was stopped, or in which no
+cosigner passed a check, does not count.
 
 Both serve their OpenAPI spec at `/api-docs/openapi.json`. The Rust clients
 `snot-cosignerd-client` and `snot-registry-client` are generated from those
