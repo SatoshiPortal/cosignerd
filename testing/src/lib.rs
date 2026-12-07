@@ -63,6 +63,12 @@ impl TempPg {
 		TempPg { dir: Some(dir), admin_url: url.clone(), name: "postgres".into(), url }
 	}
 
+	/// Whether this started the server, so that dropping it stops the server. Not so for a
+	/// server TEST_POSTGRES_HOST names.
+	pub fn owns_server(&self) -> bool {
+		self.dir.is_some()
+	}
+
 	/// A second, empty database on the same server, for daemons whose tables would clash.
 	pub fn create_database(&self, name: &str) -> String {
 		fresh_database(&self.admin_url, &database_name(&format!("{}-{}", self.name, name)))

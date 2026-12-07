@@ -979,6 +979,33 @@ async fn a_session_past_its_ttl_does_not_sign() {
 	assert_eq!(again, sigs);
 }
 
+/// With the database gone, storing a signed session takes five seconds to fail. The sweeper
+/// must not spend that on every signed session in turn: the keys of sessions that expire
+/// meanwhile wait for its next pass to be deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_is_gone_does_not_hold_up_the_sweeper() {
+	let (pg, store) = store_with(Limits::default(), Coordinators::default()).await;
+	if !pg.owns_server() {
+		// A server this test did not start, and cannot stop.
+		return;
+	}
+	for _ in 0..3 {
+		let s = store.create_session(1, owner()).unwrap();
+		let request = keyspend(s.session_pubkey, &s.nonces[0]);
+		// Signed and not stored, as after a cosign that could not reach the database.
+		store.cosign_blocking(&s.session_pubkey, &owner(), &request).unwrap();
+	}
+	store.create_session(1, owner()).unwrap();
+	drop(pg);
+
+	let started = Instant::now();
+	let aborted = store.expire(started + store.limits().session_ttl).await;
+	let took = started.elapsed();
+	assert_eq!(aborted, 1, "the abandoned session's key is deleted");
+	assert!(took < Duration::from_secs(9), "one wait for the database, not three: {:?}", took);
+	assert_eq!(store.session_count(), 3, "it is forgotten, what signed is kept until stored");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn expire_respects_the_ttl_and_the_state() {
 	let (_pg, store) = store().await;

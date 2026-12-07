@@ -62,7 +62,8 @@ impl Default for Limits {
 	}
 }
 
-/// How long storing the attestations of one session may take before it is left to the sweeper.
+/// How long storing the attestations of one session may take before it is left to the sweeper,
+/// and how long one pass of the sweeper spends on storing what is left.
 const PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a cosign answered.
@@ -339,8 +340,16 @@ impl Store {
 			}
 			(aborted, to_persist)
 		};
-		for pk in to_persist {
-			self.persist(&pk).await;
+		// One budget for all of them. With the database gone every attempt takes its whole
+		// timeout to fail, and a pass that tried each session in turn would not be back to
+		// delete the keys of expired sessions until it had been through them all.
+		let stored = async {
+			for pk in to_persist {
+				self.persist(&pk).await;
+			}
+		};
+		if tokio::time::timeout(PERSIST_TIMEOUT, stored).await.is_err() {
+			tracing::warn!("signed sessions are left to store, the next pass tries again");
 		}
 		self.sessions.lock().retain(|_, s| !s.evictable(now, self.limits.session_ttl));
 		aborted
