@@ -125,6 +125,9 @@ impl Store {
 		ChallengeResponse::sign(&self.identity, &self.domain, challenge)
 	}
 
+	/// Making the nonces is the costly part, so a full store refuses before it, and again after
+	/// since the lock is not held while they are made.
+	///
 	/// `owner` is the coordinator that asked, as authenticated. Only the owner can cosign with
 	/// the session.
 	pub fn create_session(
@@ -132,6 +135,10 @@ impl Store {
 		nb_nonces: usize,
 		owner: PublicKey,
 	) -> Result<SessionCreated, StoreError> {
+		Session::check_nonce_count(nb_nonces, self.limits.max_nonces)?;
+		if self.sessions.lock().len() >= self.limits.max_sessions {
+			return Err(StoreError::Full);
+		}
 		let s = Session::new(nb_nonces, self.limits.max_nonces, owner)?;
 		let mut map = self.sessions.lock();
 		if map.len() >= self.limits.max_sessions {

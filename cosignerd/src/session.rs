@@ -103,15 +103,20 @@ impl Session {
 		Session::from_keypair(key, nb_nonces, max_nonces, owner)
 	}
 
+	pub fn check_nonce_count(nb_nonces: usize, max_nonces: usize) -> Result<(), SessionError> {
+		if nb_nonces == 0 || nb_nonces > max_nonces {
+			return Err(SessionError::NonceCount { got: nb_nonces, max: max_nonces });
+		}
+		Ok(())
+	}
+
 	pub fn from_keypair(
 		key: Keypair,
 		nb_nonces: usize,
 		max_nonces: usize,
 		owner: PublicKey,
 	) -> Result<Session, SessionError> {
-		if nb_nonces == 0 || nb_nonces > max_nonces {
-			return Err(SessionError::NonceCount { got: nb_nonces, max: max_nonces });
-		}
+		Session::check_nonce_count(nb_nonces, max_nonces)?;
 		let mut secnonces = Vec::with_capacity(nb_nonces);
 		let mut pubnonces = Vec::with_capacity(nb_nonces);
 		for _ in 0..nb_nonces {

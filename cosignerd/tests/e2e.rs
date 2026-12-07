@@ -219,6 +219,15 @@ async fn nonce_count_is_checked_before_the_session_limit() {
 	));
 	assert_eq!(store.create_session(7, owner()).unwrap().nonces.len(), 7);
 	assert_eq!(store.session_count(), 1);
+
+	store.create_session(1, owner()).unwrap();
+	store.create_session(1, owner()).unwrap();
+	assert!(matches!(
+		store.create_session(0, owner()),
+		Err(StoreError::Session(SessionError::NonceCount { got: 0, .. }))
+	));
+	assert!(matches!(store.create_session(1024, owner()), Err(StoreError::Full)));
+	assert_eq!(store.session_count(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
