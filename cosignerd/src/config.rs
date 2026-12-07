@@ -32,8 +32,11 @@ pub struct Config {
 	pub max_nonces: usize,
 	/// Largest cosign request body read; bigger ones get 413.
 	pub max_cosign_body_bytes: usize,
-	/// Coordinators allowed to open sessions and cosign, by public key. Empty serves any key.
+	/// Coordinators allowed to open sessions and cosign, by public key.
 	pub coordinators: Vec<PublicKey>,
+	/// Serve any coordinator key instead of `coordinators`. One of the two is required, so a
+	/// cosigner is open to anyone only when its operator says so.
+	pub allow_any_coordinator: bool,
 	/// Most a coordinator's signed timestamp may differ from this cosigner's clock.
 	#[serde(with = "duration")]
 	pub max_coordinator_clock_delta: Duration,
@@ -53,6 +56,7 @@ impl Default for Config {
 			max_nonces: limits.max_nonces,
 			max_cosign_body_bytes: limits.max_cosign_body_bytes,
 			coordinators: coordinators.allowed,
+			allow_any_coordinator: false,
 			max_coordinator_clock_delta: coordinators.max_clock_delta,
 		}
 	}
@@ -102,6 +106,15 @@ pub fn load(file: &Path) -> Result<Config, figment::Error> {
 	// against the normalised name. Signed as "Example.com" it would never verify.
 	config.domain = snot_protocol::domain::normalize(&config.domain)
 		.map_err(|e| figment::Error::from(format!("domain: {}", e)))?;
+	match (config.coordinators.is_empty(), config.allow_any_coordinator) {
+		(true, false) => return Err(figment::Error::from(
+			"coordinators is required, or allow_any_coordinator = true to serve any key",
+		)),
+		(false, true) => return Err(figment::Error::from(
+			"coordinators and allow_any_coordinator are both set, choose one",
+		)),
+		_ => {},
+	}
 	// Each of these at zero leaves a cosigner that starts, looks healthy and serves nobody.
 	for (name, zero) in [
 		("session_ttl", config.session_ttl.is_zero()),
@@ -196,7 +209,8 @@ mod test {
 		jail.clear_env();
 		let base = "data_dir = \"d\"\ndatabase_url = \"postgres://x\"\n";
 		let domain = if line.starts_with("domain") { "" } else { "domain = \"a.example\"\n" };
-		jail.create_file("c.toml", &format!("{}{}{}\n", base, domain, line))?;
+		let open = if line.contains("coordinator") { "" } else { "allow_any_coordinator = true\n" };
+		jail.create_file("c.toml", &format!("{}{}{}{}\n", base, domain, open, line))?;
 		load(Path::new("c.toml"))
 	}
 
@@ -236,10 +250,32 @@ mod test {
 	}
 
 	#[test]
+	fn serving_any_coordinator_is_opt_in() {
+		figment::Jail::expect_with(|jail| {
+			let key = "02bbaeff9dc50394a21886a2cf2018fce2e3a215032ba4f0ff9bb7b37c52614605";
+			let e = with(jail, "coordinators = []").unwrap_err();
+			assert!(e.to_string().contains("allow_any_coordinator = true"), "{}", e);
+			let c = with(jail, "allow_any_coordinator = true\ncoordinators = []")?;
+			assert!(c.coordinators().allowed.is_empty(), "the store serves any key");
+			assert_eq!(with(jail, &format!("coordinators = [{:?}]", key))?.coordinators.len(), 1);
+			let both = format!("allow_any_coordinator = true\ncoordinators = [{:?}]", key);
+			let e = with(jail, &both).unwrap_err();
+			assert!(e.to_string().contains("choose one"), "{}", e);
+
+			jail.set_env("COSIGNERD_ALLOW_ANY_COORDINATOR", "true");
+			let without = "data_dir = \"d\"\ndomain = \"d\"\ndatabase_url = \"x\"\n";
+			jail.create_file("env.toml", without)?;
+			assert!(load(Path::new("env.toml"))?.allow_any_coordinator);
+			Ok(())
+		});
+	}
+
+	#[test]
 	fn file_data_dir_domain_and_database_url_are_required() {
 		figment::Jail::expect_with(|jail| {
 			jail.clear_env();
-			let all = "data_dir = \"d\"\ndomain = \"d\"\ndatabase_url = \"postgres://x\"\n";
+			let all = "data_dir = \"d\"\ndomain = \"d\"\ndatabase_url = \"postgres://x\"\n\
+				allow_any_coordinator = true\n";
 			jail.create_file("all.toml", all)?;
 			assert_eq!(load(Path::new("all.toml"))?.domain, "d");
 			for key in ["data_dir", "domain", "database_url"] {

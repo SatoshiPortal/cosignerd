@@ -33,7 +33,7 @@ fn create_makes_the_data_dir_and_start_uses_it() {
 	let config = dir.join("cosignerd.toml");
 	let toml = format!(
 		"data_dir = {:?}\ndomain = \"Init.Example\"\nlisten = \"127.0.0.1:3593\"\n\
-		database_url = {:?}\n",
+		database_url = {:?}\nallow_any_coordinator = true\n",
 		data_dir, pg.url,
 	);
 	std::fs::write(&config, toml).unwrap();
@@ -102,7 +102,8 @@ fn start_without_an_identity_key_refuses_and_writes_nothing() {
 	std::fs::create_dir_all(&dir).unwrap();
 	let config = dir.join("cosignerd.toml");
 	let toml = format!(
-		"data_dir = {:?}\ndomain = \"nokey.example\"\ndatabase_url = \"postgres://unused\"\n",
+		"data_dir = {:?}\ndomain = \"nokey.example\"\ndatabase_url = \"postgres://unused\"\n\
+		allow_any_coordinator = true\n",
 		dir,
 	);
 	std::fs::write(&config, toml).unwrap();

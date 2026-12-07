@@ -3,8 +3,9 @@
 //! can cosign with the session.
 //!
 //! A cosigner may list the coordinators it serves, and then only a listed key gets in. With an
-//! empty list any key does. The signature is asked for all the same: it is not there to keep
-//! anyone out, it is what ties the request that opens a session to the one that signs with it.
+//! empty list any key does, which the config allows only with `allow_any_coordinator`. The
+//! signature is asked for all the same: it is not there to keep anyone out, it is what ties
+//! the request that opens a session to the one that signs with it.
 //!
 //! The list is not published, and the answers here must not publish it either: whether a key
 //! is listed is only ever told to someone who signed with that key.

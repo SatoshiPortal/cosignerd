@@ -105,8 +105,9 @@ the one who opened it. A coordinator that gives up on a session ends it with
 `DELETE /api/v1/session/{session_pubkey}`, and the session and its key are
 deleted at once instead of at the end of `session_ttl`.
 
-By default any key may open sessions. `coordinators`, a list of public keys,
-limits that to those keys. The list is never published.
+A cosigner serves only the coordinator keys listed in `coordinators`, and the
+list is never published. `allow_any_coordinator = true` serves any key instead;
+one of the two is required, so a cosigner is open to anyone only on purpose.
 
 ## Example usage
 
