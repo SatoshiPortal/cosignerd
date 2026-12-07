@@ -82,7 +82,8 @@ Sessions expire after `session_ttl` (default 60 seconds) and at most
 `max_sessions` (default 1000) are open at once. A session asks for at most
 `max_nonces` nonces (default 21845), one per sighash it will sign, and a cosign
 request body is at most `max_cosign_body_bytes` (default 64 MiB). All are in
-the config file.
+the config file. `/api/v1/limits` reports all but `max_sessions` to
+the coordinators it serves, so a coordinator can tell whether its requests fit.
 
 A coordinator signs every request that opens or uses a session, with a key of
 its own, in a `snot-coordinator` header; the OpenAPI spec describes the

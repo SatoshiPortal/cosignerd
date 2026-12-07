@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 use snot_protocol::attestation::SnotOutputKeyAttestation;
 use snot_protocol::challenge::ChallengeResponse;
 use snot_protocol::crypto::Hex32;
-use snot_protocol::protocol::{CosignRequest, SessionCreated, SessionStatus, StateName};
+use snot_protocol::protocol::{
+	CosignRequest, SessionCreated, SessionLimits, SessionStatus, StateName,
+};
 use snot_protocol::secp::musig::PartialSignature;
 use snot_protocol::secp::{Keypair, PublicKey};
 
@@ -33,6 +35,17 @@ pub struct Limits {
 	pub max_nonces: usize,
 	/// Every sig of a cosign request carries its signer set and the prevouts of its transaction.
 	pub max_cosign_body_bytes: usize,
+}
+
+impl Limits {
+	/// The part a coordinator needs to know.
+	pub fn session_limits(&self) -> SessionLimits {
+		SessionLimits {
+			session_ttl_secs: self.session_ttl.as_secs(),
+			max_nonces: self.max_nonces,
+			max_cosign_body_bytes: self.max_cosign_body_bytes,
+		}
+	}
 }
 
 impl Default for Limits {

@@ -7,7 +7,8 @@ use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 
 use snot_protocol::protocol::{
-	CosignRequest, CosignResponse, CreateSession, ErrorResponse, SessionCreated, SessionStatus,
+	CosignRequest, CosignResponse, CreateSession, ErrorResponse, SessionCreated, SessionLimits,
+	SessionStatus,
 };
 use snot_protocol::secp::PublicKey;
 
@@ -15,6 +16,27 @@ use crate::store::Store;
 
 use super::Json;
 use super::error::Error;
+
+/// Only for the coordinators this cosigner serves.
+#[utoipa::path(
+	get,
+	path = "/api/v1/limits",
+	tag = "session",
+	security(("coordinator" = [])),
+	summary = "What one session may ask of this cosigner",
+	description = "Signed like the calls that open and use a session, so a coordinator learns \
+		whether it is served and whether its requests fit before it opens one.",
+	responses((status = 200, description = "OK", body = SessionLimits)),
+)]
+pub(super) async fn limits(
+	State(store): State<Arc<Store>>,
+	headers: HeaderMap,
+) -> Result<Json<SessionLimits>, Error> {
+	let coordinators = store.coordinators();
+	let header = coordinators.read_header(&headers, SystemTime::now())?;
+	coordinators.authenticate(&header, &store.domain, "GET", "/api/v1/limits", &[])?;
+	Ok(Json(store.limits().session_limits()))
+}
 
 /// An empty body means one nonce.
 #[utoipa::path(

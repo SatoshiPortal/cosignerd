@@ -306,6 +306,7 @@ mod http {
 		// The spec asks for the header where the cosigner does, with no way around it.
 		let header = serde_json::json!([{ "coordinator": [] }]);
 		for (route, method, asks) in [
+			("/api/v1/limits", "get", true),
 			("/api/v1/session", "post", true),
 			("/api/v1/session/{session_pubkey}/cosign", "post", true),
 			("/api/v1/session/{session_pubkey}", "get", false),
@@ -416,6 +417,14 @@ mod http {
 		let (_pg, store) = store_with(limits, Coordinators::default()).await;
 		let app = snot_cosignerd::api::router(store.clone());
 
+		let (_, limits) = call(&app, "GET", "/api/v1/limits", None).await;
+		assert_eq!(
+			limits,
+			serde_json::json!({
+				"session_ttl_secs": 60, "max_nonces": 2, "max_cosign_body_bytes": 1024,
+			})
+		);
+
 		let (s, err) =
 			call(&app, "POST", "/api/v1/session", Some(serde_json::json!({"nb_nonces": 3}))).await;
 		assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -457,6 +466,21 @@ mod http {
 		(status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
 	}
 
+	async fn get_signed(
+		app: &axum::Router,
+		uri: &str,
+		auth: Option<CoordinatorSignature>,
+	) -> (StatusCode, serde_json::Value) {
+		let mut req = Request::builder().method("GET").uri(uri);
+		if let Some(a) = auth {
+			req = req.header(HEADER, a.to_string());
+		}
+		let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+		let status = resp.status();
+		let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+		(status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn only_listed_coordinators() {
 		let coordinator = Keypair::from_secret_bytes([5u8; 32]).unwrap();
@@ -477,6 +501,16 @@ mod http {
 
 		let (_, info) = call(&app, "GET", "/api/v1/info", None).await;
 		assert!(info.get("coordinators").is_none(), "the list is not published: {}", info);
+
+		let limits = "/api/v1/limits";
+		let sign_get = |key: &Keypair| {
+			Some(CoordinatorSignature::sign(key, now, "test.example", "GET", limits, b""))
+		};
+		assert_eq!(get_signed(&app, limits, None).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(get_signed(&app, limits, sign_get(&stranger)).await.0, StatusCode::FORBIDDEN);
+		let (s, l) = get_signed(&app, limits, sign_get(&coordinator)).await;
+		assert_eq!(s, StatusCode::OK);
+		assert_eq!(l["max_nonces"], 21845);
 
 		let open = "/api/v1/session";
 		let body = r#"{"nb_nonces": 1}"#;
@@ -513,6 +547,10 @@ mod http {
 			);
 			Some(CoordinatorSignature { coordinator_pubkey: named.public_key(), ..by_stranger })
 		};
+		let for_listed = get_signed(&app, limits, forged(&coordinator)).await;
+		let for_stranger = get_signed(&app, limits, forged(&stranger)).await;
+		assert_eq!(for_listed.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(for_listed, for_stranger);
 		let for_listed = post_signed(&app, open, body, forged(&coordinator)).await;
 		let for_stranger = post_signed(&app, open, body, forged(&stranger)).await;
 		assert_eq!(for_listed.0, StatusCode::UNAUTHORIZED);
@@ -528,21 +566,26 @@ mod http {
 		let owner = Keypair::from_secret_bytes([8u8; 32]).unwrap();
 		let other = Keypair::from_secret_bytes([7u8; 32]).unwrap();
 		let open = "/api/v1/session";
+		let limits = "/api/v1/limits";
 
 		// No header, or one that is not right, opens nothing and is told nothing.
 		let (s, err) = post_signed(&app, open, "", None).await;
 		assert_eq!(s, StatusCode::UNAUTHORIZED);
 		assert_eq!(err["message"], "missing snot-coordinator header");
+		assert_eq!(get_signed(&app, limits, None).await.0, StatusCode::UNAUTHORIZED);
 		let (s, _) =
 			post_signed(&app, open, "", signed(&owner, "POST", open, "another body")).await;
 		assert_eq!(s, StatusCode::UNAUTHORIZED);
-		let (s, _) = post_signed(&app, open, "", signed(&owner, "GET", open, "")).await;
+		let (s, _) = post_signed(&app, open, "", signed(&owner, "GET", limits, "")).await;
 		assert_eq!(s, StatusCode::UNAUTHORIZED, "a signature for another request");
 		assert_eq!(store.session_count(), 0);
 
 		// Any key that signs is served. Neither of these is on a list; there is none.
-		let (s, _) = post_signed(&app, open, "", signed(&other, "POST", open, "")).await;
-		assert_eq!(s, StatusCode::OK);
+		for key in [&owner, &other] {
+			let (s, l) = get_signed(&app, limits, signed(key, "GET", limits, "")).await;
+			assert_eq!(s, StatusCode::OK);
+			assert_eq!(l["max_nonces"], 21845);
+		}
 		let (s, created) = post_signed(&app, open, "", signed(&owner, "POST", open, "")).await;
 		assert_eq!(s, StatusCode::OK);
 		let created: snot_protocol::protocol::SessionCreated =
@@ -568,7 +611,7 @@ mod http {
 			.body(Body::empty())
 			.unwrap();
 		assert_eq!(app.clone().oneshot(unsigned).await.unwrap().status(), StatusCode::OK);
-		assert_eq!(call(&app, "GET", "/api/v1/info", None).await.0, StatusCode::OK);
+		assert_eq!(get_signed(&app, "/api/v1/info", None).await.0, StatusCode::OK);
 		let challenge = format!("{{\"challenge\": \"{}\"}}", "11".repeat(32));
 		let (s, _) = post_signed(&app, "/api/v1/challenge", &challenge, None).await;
 		assert_eq!(s, StatusCode::OK);

@@ -26,7 +26,8 @@ nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and th
 returns the partial signatures and the attestations. A session that has not signed within its \
 lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.
 
-Both calls carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: \
+Both calls and `/api/v1/limits` carry a `snot-coordinator` header, \
+`<coordinator_pubkey>:<timestamp>:<signature>`: \
 the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature \
 as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's \
 `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path \
@@ -52,7 +53,7 @@ little endian.";
 #[openapi(
 	paths(
 		identity::well_known, identity::info, identity::challenge,
-		session::create_session, session::status, session::cosign,
+		session::limits, session::create_session, session::status, session::cosign,
 	),
 	info(title = "SNOT cosigner", version = "1", description = API_DESCRIPTION),
 	tags((name = "identity"), (name = "session")),
@@ -133,6 +134,7 @@ pub fn router(store: Arc<Store>) -> Router {
 		.route("/.well-known/snot", get(identity::well_known))
 		.route("/api/v1/info", get(identity::info))
 		.route("/api/v1/challenge", post(identity::challenge))
+		.route("/api/v1/limits", get(session::limits))
 		.route("/api/v1/session", post(session::create_session))
 		.route(
 			"/api/v1/session/{session_pubkey}/cosign",

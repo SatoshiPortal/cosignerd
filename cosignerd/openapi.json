@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SNOT cosigner",
-    "description": "Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.\n\nTwo calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.\n\nBoth calls carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.\n\nA session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.\n\nA cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.\n\nTagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.",
+    "description": "Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.\n\nTwo calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.\n\nBoth calls and `/api/v1/limits` carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.\n\nA session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.\n\nA cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.\n\nTagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.",
     "contact": {
       "name": "Team Second",
       "email": "hello@second.tech"
@@ -107,6 +107,39 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/limits": {
+      "get": {
+        "tags": [
+          "session"
+        ],
+        "summary": "What one session may ask of this cosigner",
+        "description": "Signed like the calls that open and use a session, so a coordinator learns whether it is served and whether its requests fit before it opens one.",
+        "operationId": "limits",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLimits"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/CoordinatorAuth"
+          },
+          "403": {
+            "$ref": "#/components/responses/CoordinatorNotAllowed"
+          }
+        },
+        "security": [
+          {
+            "coordinator": []
+          }
+        ]
       }
     },
     "/api/v1/session": {
@@ -495,6 +528,33 @@
           "session_pubkey": {
             "$ref": "#/components/schemas/PublicKey",
             "description": "The session's ephemeral key, deleted once the session signed or ended."
+          }
+        }
+      },
+      "SessionLimits": {
+        "type": "object",
+        "description": "What a coordinator may ask of one session.",
+        "required": [
+          "session_ttl_secs",
+          "max_nonces",
+          "max_cosign_body_bytes"
+        ],
+        "properties": {
+          "max_cosign_body_bytes": {
+            "type": "integer",
+            "description": "Largest cosign request body accepted.",
+            "minimum": 0
+          },
+          "max_nonces": {
+            "type": "integer",
+            "description": "Most nonces a session may ask for, one per sighash it will sign.",
+            "minimum": 1
+          },
+          "session_ttl_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A session is dropped this long after it was opened, signed or not.",
+            "minimum": 0
           }
         }
       },

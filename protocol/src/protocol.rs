@@ -18,6 +18,19 @@ pub struct Info {
 	pub cosigner_pubkey: PublicKey,
 }
 
+/// What a coordinator may ask of one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLimits {
+	/// A session is dropped this long after it was opened, signed or not.
+	pub session_ttl_secs: u64,
+	/// Most nonces a session may ask for, one per sighash it will sign.
+	#[cfg_attr(feature = "utoipa", schema(minimum = 1))]
+	pub max_nonces: usize,
+	/// Largest cosign request body accepted.
+	pub max_cosign_body_bytes: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
