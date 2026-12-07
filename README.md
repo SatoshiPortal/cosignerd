@@ -94,9 +94,11 @@ the coordinators it serves, so a coordinator can tell whether its requests fit.
 A coordinator signs every request that opens or uses a session, with a key of
 its own, in a `snot-coordinator` header; the OpenAPI spec describes the
 signature. A session belongs to the key that opened it: no other key can
-cosign with it. The session key is not secret, every signer of the aggregate
-sees it, so it is the coordinator's signature that keeps a session to the one
-who opened it.
+cosign with it or end it. The session key is not secret, every signer of the
+aggregate sees it, so it is the coordinator's signature that keeps a session to
+the one who opened it. A coordinator that gives up on a session ends it with
+`DELETE /api/v1/session/{session_pubkey}`, and the session and its key are
+deleted at once instead of at the end of `session_ttl`.
 
 By default any key may open sessions. `coordinators`, a list of public keys,
 limits that to those keys. The list is never published.

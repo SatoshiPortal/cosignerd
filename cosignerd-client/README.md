@@ -2,11 +2,11 @@
 
 Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.
 
-Two calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.
+Two calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched. A coordinator that gives up on a session ends it with `DELETE /api/v1/session/{session_pubkey}`, which forgets it and deletes its key at once.
 
-Both calls and `/api/v1/limits` carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.
+Both calls, ending a session and `/api/v1/limits` carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.
 
-A session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.
+A session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist, and ending it from any other key succeeds without ending it, as for a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.
 
 A cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.
 
@@ -39,6 +39,7 @@ Class | Method | HTTP request | Description
 *IdentityApi* | [**challenge**](docs/IdentityApi.md#challenge) | **POST** /api/v1/challenge | Prove control of the identity key
 *IdentityApi* | [**info**](docs/IdentityApi.md#info) | **GET** /api/v1/info | Domain and identity key of this cosigner
 *IdentityApi* | [**well_known**](docs/IdentityApi.md#well_known) | **GET** /.well-known/snot | Proof that this domain belongs to a SNOT cosigner
+*SessionApi* | [**abort**](docs/SessionApi.md#abort) | **DELETE** /api/v1/session/{session_pubkey} | End a session that is no longer needed
 *SessionApi* | [**cosign**](docs/SessionApi.md#cosign) | **POST** /api/v1/session/{session_pubkey}/cosign | Produce the partial signatures, delete the key and attest
 *SessionApi* | [**create_session**](docs/SessionApi.md#create_session) | **POST** /api/v1/session | Start a new cosigning session
 *SessionApi* | [**limits**](docs/SessionApi.md#limits) | **GET** /api/v1/limits | What one session may ask of this cosigner

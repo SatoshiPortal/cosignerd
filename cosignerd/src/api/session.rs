@@ -141,8 +141,8 @@ fn parse_pubkey(s: &str) -> Result<PublicKey, Error> {
 			spent twice, a signer set without the session's key, an input that does not spend an \
 			output of its signer set, or more sigs than the session has nonces.",
 			body = ErrorResponse),
-		(status = 404, description = "No such session, it expired, or another coordinator opened \
-			it.", body = ErrorResponse),
+		(status = 404, description = "No such session, it expired or its coordinator ended it, or \
+			another coordinator opened it.", body = ErrorResponse),
 		(status = 409, description = "The session has ended: it was aborted, or `session_ttl` \
 			passed before this request could be signed.", body = ErrorResponse),
 		(status = 413, description = "The body is above the cosigner's `max_cosign_body_bytes`.",
@@ -196,7 +196,8 @@ pub(super) async fn cosign(
 	responses(
 		(status = 200, description = "OK", body = SessionStatus),
 		(status = 400, description = "Invalid session pubkey.", body = ErrorResponse),
-		(status = 404, description = "No such session, or it expired.", body = ErrorResponse),
+		(status = 404, description = "No such session, it expired, or its coordinator ended it.",
+			body = ErrorResponse),
 	),
 )]
 pub(super) async fn status(
@@ -205,4 +206,43 @@ pub(super) async fn status(
 ) -> Result<Json<SessionStatus>, Error> {
 	let pk = parse_pubkey(&session_pubkey)?;
 	Ok(Json(store.status(&pk).await?))
+}
+
+/// Signed like the calls that open and use a session, over an empty body.
+#[utoipa::path(
+	delete,
+	path = "/api/v1/session/{session_pubkey}",
+	tag = "session",
+	security(("coordinator" = [])),
+	summary = "End a session that is no longer needed",
+	description = "A session that has not signed is forgotten now rather than when `session_ttl` \
+		runs out: its ephemeral key and nonces are deleted, it no longer counts toward \
+		`max_sessions`, and a cosign request or status for it is answered 404 like one for a \
+		session that does not exist. A `signed` session stays signed and still answers its \
+		cosign request again.\n\n\
+		Only the coordinator that opened the session can end it. Ending a session that already \
+		ended, that does not exist, or that another coordinator opened succeeds and changes \
+		nothing, so the call can be repeated.\n\n\
+		The `snot-coordinator` header signs the request with an empty body.",
+	params(("session_pubkey" = snot_protocol::openapi::PublicKey, Path,
+		description = "The session's ephemeral public key, from `SessionCreated`.")),
+	responses(
+		(status = 200, description = "The session holds no key: it ended now or before, it \
+			signed, or it is not there for this coordinator."),
+		(status = 400, description = "Invalid session pubkey.", body = ErrorResponse),
+	),
+)]
+pub(super) async fn abort(
+	State(store): State<Arc<Store>>,
+	Path(session_pubkey): Path<String>,
+	headers: HeaderMap,
+) -> Result<(), Error> {
+	let pk = parse_pubkey(&session_pubkey)?;
+	let coordinators = store.coordinators();
+	let header = coordinators.read_header(&headers, SystemTime::now())?;
+	let path = format!("/api/v1/session/{}", session_pubkey);
+	let caller = coordinators.authenticate(&header, &store.domain, "DELETE", &path, &[])?;
+	// Told the same either way: nothing to end looks like a session that is not there.
+	store.abort(&pk, &caller);
+	Ok(())
 }

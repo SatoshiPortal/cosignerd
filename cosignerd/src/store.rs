@@ -226,7 +226,8 @@ impl Store {
 
 		let mut map = self.sessions.lock();
 		let s = owned(map.get_mut(pk), caller)?;
-		// Again: checking a large request takes time, and the ttl may have run out in it.
+		// Again: checking a large request takes time, and the ttl may have run out in it, or the
+		// coordinator may have ended the session, which is then gone.
 		self.abort_if_expired(s);
 		let was_done = s.key_deleted();
 		let partial_sigs = match work {
@@ -240,6 +241,34 @@ impl Store {
 		}
 		let attestations = s.attestations().expect("signed").to_vec();
 		Ok(Cosigned { partial_sigs, attestations, fresh: !was_done })
+	}
+
+	/// Ends a session its coordinator gave up on. One that has not signed is forgotten now,
+	/// with its key and nonces, rather than when its ttl runs out, and no longer counts toward
+	/// `max_sessions`; a signed one keeps its answer. Whether this call deleted a key.
+	///
+	/// Ending a session that is not there succeeds, so does ending someone else's, which is left
+	/// as it is: the caller is told the same as for a session that is not there. Signing looks
+	/// the session up under the same lock, so nothing signs with the key once this returned.
+	pub fn abort(&self, pk: &PublicKey, caller: &PublicKey) -> bool {
+		let mut map = self.sessions.lock();
+		let state = match owned(map.get(pk), caller) {
+			Ok(s) => s.state_name(),
+			Err(_) => return false,
+		};
+		if state == StateName::Signed {
+			return false;
+		}
+		map.remove(pk);
+		if state == StateName::Created {
+			tracing::info!(session = %pk,
+				"session ended by its coordinator, ephemeral key deleted",
+			);
+		} else {
+			// Aborted when its ttl ran out.
+			tracing::info!(session = %pk, "session ended by its coordinator, it held no key");
+		}
+		state == StateName::Created
 	}
 
 	/// A session past its ttl gives up its key the moment it is asked to sign. The sweeper

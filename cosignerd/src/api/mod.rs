@@ -24,9 +24,11 @@ that the taproot output keys it signed under are SNOT.
 Two calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its \
 nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and \
 returns the partial signatures and the attestations. A session that has not signed within its \
-lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.
+lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched. A \
+coordinator that gives up on a session ends it with `DELETE /api/v1/session/{session_pubkey}`, \
+which forgets it and deletes its key at once.
 
-Both calls and `/api/v1/limits` carry a `snot-coordinator` header, \
+Both calls, ending a session and `/api/v1/limits` carry a `snot-coordinator` header, \
 `<coordinator_pubkey>:<timestamp>:<signature>`: \
 the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature \
 as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's \
@@ -36,8 +38,9 @@ cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A re
 the header is answered 401.
 
 A session belongs to the coordinator key that opened it. A cosign from any other key is \
-answered 404, like a session that does not exist. A session key is not secret, every signer of \
-the aggregate sees it, so knowing one is not enough to use the session.
+answered 404, like a session that does not exist, and ending it from any other key succeeds \
+without ending it, as for a session that does not exist. A session key is not secret, every \
+signer of the aggregate sees it, so knowing one is not enough to use the session.
 
 A cosigner may serve only some coordinators, a list it never publishes. Whether a key is served \
 is only told to a caller that signed with it: a signature that does not verify gives 401 \
@@ -54,6 +57,7 @@ little endian.";
 	paths(
 		identity::well_known, identity::info, identity::challenge,
 		session::limits, session::create_session, session::status, session::cosign,
+		session::abort,
 	),
 	info(title = "SNOT cosigner", version = "1", description = API_DESCRIPTION),
 	tags((name = "identity"), (name = "session")),
@@ -140,7 +144,7 @@ pub fn router(store: Arc<Store>) -> Router {
 			"/api/v1/session/{session_pubkey}/cosign",
 			post(session::cosign).layer(cosign_body_limit),
 		)
-		.route("/api/v1/session/{session_pubkey}", get(session::status))
+		.route("/api/v1/session/{session_pubkey}", get(session::status).delete(session::abort))
 		// The limit a route sets itself, as cosign does, is the one that counts there.
 		.layer(DefaultBodyLimit::max(SMALL_BODY_BYTES))
 		.with_state(store)

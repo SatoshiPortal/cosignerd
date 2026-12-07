@@ -81,6 +81,12 @@ async fn generated_client_signs_as_a_coordinator() {
 	let empty = CosignRequest { transactions: vec![], sigs: vec![] };
 	let refused = session_api::cosign(&signed, &session, empty).await.unwrap_err();
 	assert_eq!(status(refused), 400);
-	let status = session_api::status(&signed, &session).await.unwrap();
-	assert_eq!(status.state, StateName::Created);
+	let state = session_api::status(&signed, &session).await.unwrap().state;
+	assert_eq!(state, StateName::Created);
+
+	let unsigned = session_api::abort(&config(&domain, None), &session).await.unwrap_err();
+	assert_eq!(status(unsigned), 401);
+	session_api::abort(&signed, &session).await.unwrap();
+	let gone = session_api::status(&signed, &session).await.unwrap_err();
+	assert_eq!(status(gone), 404);
 }

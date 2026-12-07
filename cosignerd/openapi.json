@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SNOT cosigner",
-    "description": "Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.\n\nTwo calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.\n\nBoth calls and `/api/v1/limits` carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.\n\nA session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.\n\nA cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.\n\nTagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.",
+    "description": "Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.\n\nTwo calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched. A coordinator that gives up on a session ends it with `DELETE /api/v1/session/{session_pubkey}`, which forgets it and deletes its key at once.\n\nBoth calls, ending a session and `/api/v1/limits` carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.\n\nA session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist, and ending it from any other key succeeds without ending it, as for a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.\n\nA cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.\n\nTagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.",
     "contact": {
       "name": "Team Second",
       "email": "hello@second.tech"
@@ -255,7 +255,7 @@
             }
           },
           "404": {
-            "description": "No such session, or it expired.",
+            "description": "No such session, it expired, or its coordinator ended it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -265,6 +265,51 @@
             }
           }
         }
+      },
+      "delete": {
+        "tags": [
+          "session"
+        ],
+        "summary": "End a session that is no longer needed",
+        "description": "A session that has not signed is forgotten now rather than when `session_ttl` runs out: its ephemeral key and nonces are deleted, it no longer counts toward `max_sessions`, and a cosign request or status for it is answered 404 like one for a session that does not exist. A `signed` session stays signed and still answers its cosign request again.\n\nOnly the coordinator that opened the session can end it. Ending a session that already ended, that does not exist, or that another coordinator opened succeeds and changes nothing, so the call can be repeated.\n\nThe `snot-coordinator` header signs the request with an empty body.",
+        "operationId": "abort",
+        "parameters": [
+          {
+            "name": "session_pubkey",
+            "in": "path",
+            "description": "The session's ephemeral public key, from `SessionCreated`.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/PublicKey"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session holds no key: it ended now or before, it signed, or it is not there for this coordinator."
+          },
+          "400": {
+            "description": "Invalid session pubkey.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/CoordinatorAuth"
+          },
+          "403": {
+            "$ref": "#/components/responses/CoordinatorNotAllowed"
+          }
+        },
+        "security": [
+          {
+            "coordinator": []
+          }
+        ]
       }
     },
     "/api/v1/session/{session_pubkey}/cosign": {
@@ -324,7 +369,7 @@
             "$ref": "#/components/responses/CoordinatorNotAllowed"
           },
           "404": {
-            "description": "No such session, it expired, or another coordinator opened it.",
+            "description": "No such session, it expired or its coordinator ended it, or another coordinator opened it.",
             "content": {
               "application/json": {
                 "schema": {

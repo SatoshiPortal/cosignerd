@@ -281,6 +281,73 @@ async fn abandoned_session_is_aborted_and_forgotten() {
 	assert!(store.cosign(&eph, &owner(), &empty).await.is_err());
 }
 
+/// A coordinator that gives up on a session ends it, and the session and its key go at once.
+/// Only the coordinator that opened it can, and ending it again changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aborted_session_signs_nothing() {
+	let (_pg, store) = store().await;
+	let other = Keypair::from_secret_bytes([7u8; 32]).unwrap().public_key();
+	let created = store.create_session(1, owner()).unwrap();
+	let pk = created.session_pubkey;
+	let request = keyspend(pk, &created.nonces[0]);
+
+	assert!(!store.abort(&pk, &other));
+	assert_eq!(store.status(&pk).await.unwrap().state, StateName::Created,
+		"another coordinator can't end it",
+	);
+
+	assert!(store.abort(&pk, &owner()));
+	assert_eq!(store.session_count(), 0, "it no longer counts toward max_sessions");
+	assert!(matches!(store.status(&pk).await, Err(StoreError::NotFound)));
+	assert!(matches!(store.cosign(&pk, &owner(), &request).await, Err(StoreError::NotFound)));
+	assert!(matches!(store.check_cosign(&pk, &owner()), Err(StoreError::NotFound)));
+	assert!(!store.abort(&pk, &owner()), "nothing left to end");
+	assert!(!store.abort(&store.identity_pubkey(), &owner()), "no such session");
+
+	// A signed session keeps its answer.
+	let signed = store.create_session(1, owner()).unwrap();
+	let request = keyspend(signed.session_pubkey, &signed.nonces[0]);
+	let (sigs, _) = store.cosign(&signed.session_pubkey, &owner(), &request).await.unwrap();
+	assert!(!store.abort(&signed.session_pubkey, &owner()));
+	assert_eq!(store.status(&signed.session_pubkey).await.unwrap().state, StateName::Signed);
+	let (again, _) = store.cosign(&signed.session_pubkey, &owner(), &request).await.unwrap();
+	assert_eq!(again, sigs);
+}
+
+/// A cosign racing an abort for the same session: one of them wins. Once the abort deleted the
+/// key, nothing signs with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cosign_racing_an_abort_signs_only_if_it_comes_first() {
+	let (_pg, store) = store_with(Limits::default(), Coordinators::default()).await;
+	for _ in 0..32 {
+		let created = store.create_session(1, owner()).unwrap();
+		let pk = created.session_pubkey;
+		let cosigns = (0..4).map(|_| {
+			let (store, req) = (store.clone(), keyspend(pk, &created.nonces[0]));
+			tokio::spawn(async move { store.cosign(&pk, &owner(), &req).await })
+		}).collect::<Vec<_>>();
+		let aborted = {
+			let store = store.clone();
+			tokio::spawn(async move { store.abort(&pk, &owner()) }).await.unwrap()
+		};
+		let mut signed = 0;
+		for task in cosigns {
+			match task.await.unwrap() {
+				Ok(_) => signed += 1,
+				// Another cosign signed first, or the abort came first and the session is gone.
+				Err(StoreError::Session(SessionError::Finished) | StoreError::NotFound) => {},
+				Err(e) => panic!("unexpected refusal: {}", e),
+			}
+		}
+		let state = store.status(&pk).await.ok().map(|s| s.state);
+		if aborted {
+			assert_eq!((signed, state), (0, None), "signed after the abort");
+		} else {
+			assert_eq!((signed, state), (1, Some(StateName::Signed)), "the abort found it signed");
+		}
+	}
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn challenge_round_trip() {
 	let (_pg, store) = store().await;
@@ -357,6 +424,7 @@ mod http {
 			("/api/v1/session", "post", true),
 			("/api/v1/session/{session_pubkey}/cosign", "post", true),
 			("/api/v1/session/{session_pubkey}", "get", false),
+			("/api/v1/session/{session_pubkey}", "delete", true),
 			("/api/v1/challenge", "post", false),
 			("/api/v1/info", "get", false),
 		] {
@@ -426,6 +494,22 @@ mod http {
 		assert_eq!(s, StatusCode::OK);
 		assert_eq!(st["state"], "created");
 		assert!(st["attestations"].is_null());
+
+		let session = format!("/api/v1/session/{}", pk);
+		let (s, body) = call(&app, "DELETE", &session, None).await;
+		assert_eq!((s, body), (StatusCode::OK, serde_json::Value::Null));
+		let (s, _) = call(&app, "GET", &session, None).await;
+		assert_eq!(s, StatusCode::NOT_FOUND, "the session is gone");
+		let empty = serde_json::json!({"transactions": [], "sigs": []});
+		let (s, _) = call(&app, "POST", &cosign, Some(empty)).await;
+		assert_eq!(s, StatusCode::NOT_FOUND, "refused before the body is looked at");
+		let (s, _) = call(&app, "DELETE", &session, None).await;
+		assert_eq!(s, StatusCode::OK, "ending it again changes nothing");
+		let (s, _) = call(&app, "DELETE", &unknown, None).await;
+		assert_eq!(s, StatusCode::OK, "nor does ending a session that is not there");
+		let (s, err) = call(&app, "DELETE", "/api/v1/session/02", None).await;
+		assert_eq!(s, StatusCode::BAD_REQUEST);
+		assert_eq!(err, serde_json::json!({"message": "invalid pubkey"}));
 	}
 
 	/// The whole ceremony over HTTP, as a coordinator runs it.
@@ -573,7 +657,24 @@ mod http {
 		uri: &str,
 		auth: Option<CoordinatorSignature>,
 	) -> (StatusCode, serde_json::Value) {
-		let mut req = Request::builder().method("GET").uri(uri);
+		without_body(app, "GET", uri, auth).await
+	}
+
+	async fn delete_signed(
+		app: &axum::Router,
+		uri: &str,
+		auth: Option<CoordinatorSignature>,
+	) -> (StatusCode, serde_json::Value) {
+		without_body(app, "DELETE", uri, auth).await
+	}
+
+	async fn without_body(
+		app: &axum::Router,
+		method: &str,
+		uri: &str,
+		auth: Option<CoordinatorSignature>,
+	) -> (StatusCode, serde_json::Value) {
+		let mut req = Request::builder().method(method).uri(uri);
 		if let Some(a) = auth {
 			req = req.header(HEADER, a.to_string());
 		}
@@ -628,6 +729,15 @@ mod http {
 		let (s, created) = post_signed(&app, open, body, sign(&coordinator, open, body)).await;
 		assert_eq!(s, StatusCode::OK);
 		let pk = created["session_pubkey"].as_str().unwrap().to_owned();
+		let session = format!("/api/v1/session/{}", pk);
+		let sign_delete = |key: &Keypair| {
+			Some(CoordinatorSignature::sign(key, now, "test.example", "DELETE", &session, b""))
+		};
+		let (s, _) = delete_signed(&app, &session, None).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED);
+		let (s, _) = delete_signed(&app, &session, sign_delete(&stranger)).await;
+		assert_eq!(s, StatusCode::FORBIDDEN);
+		assert_eq!(store.status(&pk.parse().unwrap()).await.unwrap().state, StateName::Created);
 
 		let unknown = format!("/api/v1/session/{}/cosign", store.identity_pubkey());
 		let (s, _) = post_signed(&app, &unknown, "{}", None).await;
@@ -765,6 +875,19 @@ mod http {
 		let (s, _) = post_signed(&app, &cosign, &theirs, forged).await;
 		assert_eq!(s, StatusCode::UNAUTHORIZED);
 
+		// Nor can it end the session, and it is told the same as for one that is not there.
+		let sign_delete = |key: &Keypair, path: &str| {
+			Some(CoordinatorSignature::sign(key, now, "test.example", "DELETE", path, b""))
+		};
+		let session = format!("/api/v1/session/{}", pk);
+		let gone = format!("/api/v1/session/{}", store.identity_pubkey());
+		let ended = delete_signed(&app, &session, sign_delete(&other, &session)).await;
+		assert_eq!(ended, delete_signed(&app, &gone, sign_delete(&other, &gone)).await);
+		assert_eq!(ended.0, StatusCode::OK);
+		let (s, _) = delete_signed(&app, &session, sign_delete(&owner, &gone)).await;
+		assert_eq!(s, StatusCode::UNAUTHORIZED, "the signature commits to the path");
+		assert_eq!(store.status(&pk).await.unwrap().state, StateName::Created, "still open");
+
 		// Below the API the rule is the same.
 		let req: CosignRequest = serde_json::from_str(&theirs).unwrap();
 		assert!(matches!(
@@ -820,6 +943,7 @@ async fn a_session_past_its_ttl_does_not_sign() {
 		.await;
 	assert!(matches!(refused, Err(StoreError::Session(SessionError::Finished))));
 	assert_eq!(store.status(&late.session_pubkey).await.unwrap().state, StateName::Aborted);
+	assert!(!store.abort(&late.session_pubkey, &owner()), "it expired, nothing left to end");
 
 	// The check a handler makes before it reads a body says the same, and deletes the key.
 	let refused = store.check_cosign(&asked.session_pubkey, &owner());

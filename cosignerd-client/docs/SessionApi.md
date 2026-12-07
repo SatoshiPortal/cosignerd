@@ -4,11 +4,42 @@ All URIs are relative to *http://localhost*
 
 Method | HTTP request | Description
 ------------- | ------------- | -------------
+[**abort**](SessionApi.md#abort) | **DELETE** /api/v1/session/{session_pubkey} | End a session that is no longer needed
 [**cosign**](SessionApi.md#cosign) | **POST** /api/v1/session/{session_pubkey}/cosign | Produce the partial signatures, delete the key and attest
 [**create_session**](SessionApi.md#create_session) | **POST** /api/v1/session | Start a new cosigning session
 [**limits**](SessionApi.md#limits) | **GET** /api/v1/limits | What one session may ask of this cosigner
 [**status**](SessionApi.md#status) | **GET** /api/v1/session/{session_pubkey} | Session state and, once signed, the attestations
 
+
+
+## abort
+
+> abort(session_pubkey)
+End a session that is no longer needed
+
+A session that has not signed is forgotten now rather than when `session_ttl` runs out: its ephemeral key and nonces are deleted, it no longer counts toward `max_sessions`, and a cosign request or status for it is answered 404 like one for a session that does not exist. A `signed` session stays signed and still answers its cosign request again.  Only the coordinator that opened the session can end it. Ending a session that already ended, that does not exist, or that another coordinator opened succeeds and changes nothing, so the call can be repeated.  The `snot-coordinator` header signs the request with an empty body.
+
+### Parameters
+
+
+Name | Type | Description  | Required | Notes
+------------- | ------------- | ------------- | ------------- | -------------
+**session_pubkey** | **String** | The session's ephemeral public key, from `SessionCreated`. | [required] |
+
+### Return type
+
+ (empty response body)
+
+### Authorization
+
+[coordinator](../README.md#coordinator)
+
+### HTTP request headers
+
+- **Content-Type**: Not defined
+- **Accept**: application/json
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
 
 ## cosign

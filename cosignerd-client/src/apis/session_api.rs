@@ -1,7 +1,7 @@
 /*
  * SNOT cosigner
  *
- * Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.  Two calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched.  Both calls and `/api/v1/limits` carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.  A session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.  A cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.  Tagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.
+ * Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.  Two calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched. A coordinator that gives up on a session ends it with `DELETE /api/v1/session/{session_pubkey}`, which forgets it and deletes its key at once.  Both calls, ending a session and `/api/v1/limits` carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.  A session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist, and ending it from any other key succeeds without ending it, as for a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.  A cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.  Tagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.
  *
  * The version of the OpenAPI document: 1
  * Contact: hello@second.tech
@@ -14,6 +14,16 @@ use serde::{Deserialize, Serialize, de::Error as _};
 use crate::{apis::ResponseContent, models};
 use super::{Error, configuration, ContentType};
 
+
+/// struct for typed errors of method [`abort`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AbortError {
+    Status400(models::ErrorResponse),
+    Status401(models::ErrorResponse),
+    Status403(models::ErrorResponse),
+    UnknownValue(serde_json::Value),
+}
 
 /// struct for typed errors of method [`cosign`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +68,40 @@ pub enum StatusError {
     UnknownValue(serde_json::Value),
 }
 
+
+/// A session that has not signed is forgotten now rather than when `session_ttl` runs out: its ephemeral key and nonces are deleted, it no longer counts toward `max_sessions`, and a cosign request or status for it is answered 404 like one for a session that does not exist. A `signed` session stays signed and still answers its cosign request again.  Only the coordinator that opened the session can end it. Ending a session that already ended, that does not exist, or that another coordinator opened succeeds and changes nothing, so the call can be repeated.  The `snot-coordinator` header signs the request with an empty body.
+pub async fn abort(configuration: &configuration::Configuration, session_pubkey: &str) -> Result<(), Error<AbortError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_session_pubkey = session_pubkey;
+
+    let uri_str = format!("{}/api/v1/session/{session_pubkey}", configuration.base_path, session_pubkey=crate::apis::urlencode(p_path_session_pubkey));
+    let mut req_builder = configuration.client.request(reqwest::Method::DELETE, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref apikey) = configuration.api_key {
+        let key = apikey.key.clone();
+        let value = match apikey.prefix {
+            Some(ref prefix) => format!("{} {}", prefix, key),
+            None => key,
+        };
+        req_builder = req_builder.header("snot-coordinator", value);
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req).await?;
+
+    let status = resp.status();
+
+    if !status.is_client_error() && !status.is_server_error() {
+        Ok(())
+    } else {
+        let content = resp.text().await?;
+        let entity: Option<AbortError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent { status, content, entity }))
+    }
+}
 
 /// Only taproot key-spend is supported. Every `sigs` entry names an input of one of the `transactions`, its prevouts, and the complete MuSig2 signer set for it. The cosigner computes the sighash and refuses a request in which one outpoint is spent by two signatures.  MuSig2 partial signing needs the aggregate key and the aggregate nonce. Both depend on every participant and the cosigner only knows itself, so each entry carries `pubkeys`, the complete list of keys in the aggregate in aggregation order, and `agg_nonce`, the sum of every signer's public nonce as the nonce aggregator of BIP327 computes it. The cosigner does not sort. If the caller sorts keys before aggregating, it sends them sorted.  The session returned `nonces` at creation. `sigs[i]` signs with `nonces[i]`. For every `i` in `0..sigs.len()` the cosigner requires:  1. `sigs.len() <= nonces.len()`; unused nonces at the tail are never signed with 2. exactly one `j` with `sigs[i].pubkeys[j] == session_pubkey` 3. the prevout of the signed input, `sigs[i].prevouts[sigs[i].input_index]`, is the taproot output `OP_1 <key>` of the aggregate of `sigs[i].pubkeys` tweaked as `sigs[i].tweak` says, which is the key the signature is for  and then signs sighash `i` with secret nonce `i` against `sigs[i].agg_nonce`. Any rule broken gives 400. Rule 3 catches a signer set, a key order or a tweak other than the one the output was made with; the prevouts of inputs the request does not sign for are not looked at.  The cosigner cannot verify the aggregate nonce. An aggregate that leaves out nonce `i` yields a partial signature that will not aggregate into a valid signature, so nothing can be spent with it.  After this call the ephemeral secret is gone and the session is `signed`. The response carries the partial signatures, in the order of `sigs`, and one attestation per distinct taproot output key signed under. The same request returns the same answer again for as long as the session lives, so a caller on a flaky network can keep asking. Any other request gives 409; after the session expired, 404.  The header and the session are checked before the body is read: a missing or malformed header or a time too far off gives 401, a session that does not exist or that the coordinator named in the header did not open gives 404, one that ended gives 409. The signature covers the body, so a bad one gives 401 once it is read. A body above the operator's `max_cosign_body_bytes` (default 64 MiB) gives 413.
 pub async fn cosign(configuration: &configuration::Configuration, session_pubkey: &str, cosign_request: models::CosignRequest) -> Result<models::CosignResponse, Error<CosignError>> {
