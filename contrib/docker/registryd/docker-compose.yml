@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: docker.io/postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: snot
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: snot_registry
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U snot -d snot_registry"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  registryd:
+    build:
+      context: ../../..
+      dockerfile: contrib/docker/registryd/Dockerfile
+    image: snot-registryd
+    restart: unless-stopped
+    environment:
+      REGISTRYD_DATABASE_URL: postgres://snot:secret@postgres/snot_registry
+      # Local testing only: accept http and loopback/private addresses.
+      # REGISTRYD_ALLOW_INSECURE: "false"
+      # REGISTRYD_HEALTH_CHECK_INTERVAL: 60s
+      # REGISTRYD_MAX_UNHEALTHY_DURATION: 7d
+      # RUST_LOG: info
+    # Plain HTTP: put a TLS proxy in front of it.
+    ports:
+      - "127.0.0.1:3541:3541"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres:

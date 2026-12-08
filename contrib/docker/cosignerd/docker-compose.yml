@@ -1,0 +1,54 @@
+services:
+  postgres:
+    image: docker.io/postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: snot
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: snot_cosigner
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U snot -d snot_cosigner"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  cosignerd:
+    build:
+      context: ../../..
+      dockerfile: contrib/docker/cosignerd/Dockerfile
+    image: snot-cosignerd
+    restart: unless-stopped
+    # The first start creates the cosigner: a new data volume is a new cosigner.
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        if [ ! -f /var/lib/cosignerd/identity.key ]; then
+          cosignerd -C /etc/cosignerd/cosignerd.toml create
+        fi
+        exec cosignerd -C /etc/cosignerd/cosignerd.toml start
+    environment:
+      COSIGNERD_DATABASE_URL: postgres://snot:secret@postgres/snot_cosigner
+      COSIGNERD_DOMAIN: cosigner.example.com
+      COSIGNERD_COORDINATORS: '["02bbaeff9dc50394a21886a2cf2018fce2e3a215032ba4f0ff9bb7b37c52614605"]'
+      # Serve any coordinator key instead; remove COSIGNERD_COORDINATORS then.
+      # COSIGNERD_ALLOW_ANY_COORDINATOR: "false"
+      # COSIGNERD_MAX_COORDINATOR_CLOCK_DELTA: 60s
+      # COSIGNERD_SESSION_TTL: 60s
+      # COSIGNERD_MAX_SESSIONS: 1000
+      # COSIGNERD_MAX_NONCES: 21845
+      # COSIGNERD_MAX_COSIGN_BODY_BYTES: 67108864
+      # RUST_LOG: info
+    volumes:
+      - data:/var/lib/cosignerd
+    # Plain HTTP: put a TLS proxy for COSIGNERD_DOMAIN in front of it.
+    ports:
+      - "127.0.0.1:3540:3540"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres:
+  data:
