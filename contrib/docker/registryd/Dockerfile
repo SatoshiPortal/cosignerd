@@ -34,4 +34,3 @@ HEALTHCHECK --interval=10s --timeout=3s \
 	CMD curl -fsS -o /dev/null 'http://127.0.0.1:3541/api/v1/cosigner?limit=1' || exit 1
 
 ENTRYPOINT ["/usr/local/bin/registryd", "-C", "/etc/registryd/registryd.toml"]
-CMD ["start"]

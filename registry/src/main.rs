@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 use snot_registry::api::{router, Registry};
@@ -15,25 +15,8 @@ use snot_registry::verify::Verifier;
 #[command(name = "registryd", author = "Team Second <hello@second.tech>", version, about)]
 struct Cli {
 	/// Path to the configuration file
-	#[arg(global = true, short = 'C', long)]
+	#[arg(short = 'C', long)]
 	config: Option<PathBuf>,
-
-	#[command(subcommand)]
-	command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-	/// Create the database
-	Create,
-	/// Start the registry
-	Start,
-}
-
-async fn create(cfg: Config) -> anyhow::Result<()> {
-	Db::connect(&cfg.database_url).await.context("connecting to the database")?;
-	tracing::info!("database ready");
-	Ok(())
 }
 
 async fn start(cfg: Config) -> anyhow::Result<()> {
@@ -72,10 +55,7 @@ async fn main() -> anyhow::Result<()> {
 	let cli = Cli::parse();
 	let path = cli.config.context("no config file path provided")?;
 	let cfg = config::load(&path).context("error loading config file")?;
-	match cli.command {
-		Command::Create => create(cfg).await,
-		Command::Start => start(cfg).await,
-	}
+	start(cfg).await
 }
 
 async fn shutdown_signal() {
