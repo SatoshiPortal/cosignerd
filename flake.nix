@@ -18,8 +18,9 @@
 						("openapi-generator-cli is ${pkgs.openapi-generator-cli.version}, expected 7.22.0; "
 							+ "regenerate the clients and bump this pin");
 					pkgs.openapi-generator-cli;
-				cosignerd = rustPlatform.buildRustPackage {
-					pname = "snot";
+				# Release build of one binary of the workspace.
+				mkDaemon = { pname, cargoBuildFlags }: rustPlatform.buildRustPackage {
+					inherit pname cargoBuildFlags;
 					version = "0.1.0";
 					src = pkgs.lib.cleanSourceWith {
 						src = ./.;
@@ -29,16 +30,23 @@
 							&& base != "target";
 					};
 					cargoLock.lockFile = ./Cargo.lock;
-					# Builds every crate.
-					cargoBuildFlags = [ "--workspace" ];
 					# Tests need a postgres server; run them in the dev shell instead.
 					doCheck = false;
+					meta.mainProgram = pname;
+				};
+				cosignerd = mkDaemon {
+					pname = "cosignerd";
+					cargoBuildFlags = [ "-p" "snot-cosignerd" "--bin" "cosignerd" ];
+				};
+				registryd = mkDaemon {
+					pname = "registryd";
+					cargoBuildFlags = [ "-p" "snot-registry" "--bin" "registryd" "--features" "server" ];
 				};
 			in
 			{
 				packages = {
 					default = cosignerd;
-					snot = cosignerd;
+					inherit cosignerd registryd;
 				};
 
 				checks.build = cosignerd;
