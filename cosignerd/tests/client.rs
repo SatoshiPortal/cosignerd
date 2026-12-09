@@ -18,24 +18,24 @@ use snot_cosignerd_client::coordinator::{CoordinatorAuth, MAX_ANSWER_BYTES};
 use snot_cosignerd_client::models::{CosignRequest, CreateSession, StateName};
 use snot_protocol::secp::Keypair;
 
-use snot_testing::TempPg;
+use snot_testing::TempDb;
 
 /// A cosigner on a local port that serves only `coordinator`.
-async fn cosigner(coordinator: &Keypair) -> (TempPg, Arc<Store>, String) {
+async fn cosigner(coordinator: &Keypair) -> (TempDb, Arc<Store>, String) {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let domain = listener.local_addr().unwrap().to_string();
-	let pg = TempPg::start();
+	let db = TempDb::new();
 	let id = Keypair::from_secret_bytes([42u8; 32]).unwrap();
 	let coordinators = Coordinators {
 		allowed: vec![coordinator.public_key()],
 		..Coordinators::default()
 	};
-	let store = Store::connect(&pg.url, id, domain.clone(), Limits::default(), coordinators)
+	let store = Store::connect(&db.path, id, domain.clone(), Limits::default(), coordinators)
 		.await.unwrap();
 	let store = Arc::new(store);
 	let app = snot_cosignerd::api::router(store.clone());
 	tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-	(pg, store, domain)
+	(db, store, domain)
 }
 
 fn config(domain: &str, coordinator: Option<&Keypair>) -> Configuration {
@@ -65,7 +65,7 @@ fn status<T>(e: Error<T>) -> u16 {
 async fn generated_client_signs_as_a_coordinator() {
 	let coordinator = Keypair::from_secret_bytes([5u8; 32]).unwrap();
 	let stranger = Keypair::from_secret_bytes([6u8; 32]).unwrap();
-	let (_pg, store, domain) = cosigner(&coordinator).await;
+	let (_db, store, domain) = cosigner(&coordinator).await;
 	let signed = config(&domain, Some(&coordinator));
 
 	let info = identity_api::info(&config(&domain, None)).await.unwrap();

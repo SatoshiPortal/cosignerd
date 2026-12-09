@@ -86,6 +86,40 @@ impl Drop for TempPg {
 	}
 }
 
+/// A directory of one test's own for its SQLite databases, deleted on drop.
+pub struct TempDb {
+	dir: PathBuf,
+	/// The test's database. Nothing creates it before the code under test opens it.
+	pub path: PathBuf,
+}
+
+impl TempDb {
+	pub fn new() -> TempDb {
+		let dir = std::env::temp_dir().join(format!("snot-test-db-{}", rand::random::<u64>()));
+		std::fs::create_dir(&dir).unwrap();
+		// A database holds what a cosigner signed; the tests' are no one else's to read either.
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+		}
+		let path = dir.join("test.sqlite");
+		TempDb { dir, path }
+	}
+}
+
+impl Default for TempDb {
+	fn default() -> TempDb {
+		TempDb::new()
+	}
+}
+
+impl Drop for TempDb {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_dir_all(&self.dir);
+	}
+}
+
 fn postgres_host() -> Option<String> {
 	std::env::var(TEST_POSTGRES_HOST).ok().filter(|h| !h.is_empty())
 }
@@ -163,5 +197,19 @@ mod test {
 		assert_eq!(a.len(), MAX_DATABASE_NAME_BYTES);
 		assert_ne!(a, b);
 		assert_eq!(a, database_name(&format!("{}a", long)), "the same in every run");
+	}
+
+	#[test]
+	fn the_directory_goes_with_it() {
+		let db = TempDb::new();
+		std::fs::write(&db.path, b"x").unwrap();
+		let dir = db.dir.clone();
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+		}
+		drop(db);
+		assert!(!dir.exists());
 	}
 }

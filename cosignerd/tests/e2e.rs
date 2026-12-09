@@ -21,7 +21,7 @@ use snot_protocol::secp::musig::{
 use snot_protocol::secp::{Keypair, PublicKey};
 use snot_protocol::sighash::{apply_tweak, CosignRequest, SigSpec, SighashType, Tweak};
 
-use snot_testing::TempPg;
+use snot_testing::TempDb;
 
 /// The coordinator these tests open their sessions as. Every session has one.
 fn coordinator_key() -> Keypair {
@@ -32,17 +32,17 @@ fn owner() -> PublicKey {
 	coordinator_key().public_key()
 }
 
-/// Each test gets its own postgres; the TempPg must outlive the store.
-async fn store() -> (TempPg, Arc<Store>) {
+/// Each test gets its own database; the TempDb must outlive the store.
+async fn store() -> (TempDb, Arc<Store>) {
 	store_with(Limits { max_sessions: 3, ..Limits::default() }, Coordinators::default()).await
 }
 
-async fn store_with(limits: Limits, coordinators: Coordinators) -> (TempPg, Arc<Store>) {
-	let pg = TempPg::start();
+async fn store_with(limits: Limits, coordinators: Coordinators) -> (TempDb, Arc<Store>) {
+	let db = TempDb::new();
 	let id = Keypair::from_secret_bytes([42u8; 32]).unwrap();
-	let store = Store::connect(&pg.url, id, "test.example".into(), limits, coordinators)
+	let store = Store::connect(&db.path, id, "test.example".into(), limits, coordinators)
 		.await.unwrap();
-	(pg, Arc::new(store))
+	(db, Arc::new(store))
 }
 
 fn bt_xonly(pk: snot_protocol::secp::XOnlyPublicKey) -> bitcoin::XOnlyPublicKey {
@@ -51,7 +51,7 @@ fn bt_xonly(pk: snot_protocol::secp::XOnlyPublicKey) -> bitcoin::XOnlyPublicKey 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_party_keyspend_round_trip() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let other = Keypair::from_secret_bytes([9u8; 32]).unwrap();
 
 	let created = store.create_session(1, owner()).unwrap();
@@ -214,7 +214,7 @@ fn keyspend(
 /// The key signs for exactly one of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_cosigns_sign_once() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let created = store.create_session(1, owner()).unwrap();
 	let pk = created.session_pubkey;
 
@@ -254,7 +254,7 @@ async fn racing_cosigns_sign_once() {
 /// another request for it waits for that answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn while_a_session_signs_the_others_are_served() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let created = store.create_session(1, owner()).unwrap();
 	let pk = created.session_pubkey;
 	let (request, another) = (keyspend(pk, &created.nonces[0]), keyspend(pk, &created.nonces[0]));
@@ -298,7 +298,7 @@ async fn while_a_session_signs_the_others_are_served() {
 /// it. The session is left with nothing, and whoever waited for its answer is told so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cosign_that_is_lost_leaves_nobody_waiting() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let created = store.create_session(1, owner()).unwrap();
 	let pk = created.session_pubkey;
 	let request = keyspend(pk, &created.nonces[0]);
@@ -326,7 +326,7 @@ async fn a_cosign_that_is_lost_leaves_nobody_waiting() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nonce_count_is_checked_before_the_session_limit() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	assert!(matches!(
 		store.create_session(0, owner()),
 		Err(StoreError::Session(SessionError::NonceCount { got: 0, .. }))
@@ -346,7 +346,7 @@ async fn nonce_count_is_checked_before_the_session_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abandoned_session_is_aborted_and_forgotten() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let eph = store.create_session(1, owner()).unwrap().session_pubkey;
 	assert_eq!(store.expire(Instant::now() + Duration::from_secs(120)).await, 1);
 	assert_eq!(store.session_count(), 0,
@@ -361,7 +361,7 @@ async fn abandoned_session_is_aborted_and_forgotten() {
 /// Only the coordinator that opened it can, and ending it again changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_aborted_session_signs_nothing() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let other = Keypair::from_secret_bytes([7u8; 32]).unwrap().public_key();
 	let created = store.create_session(1, owner()).unwrap();
 	let pk = created.session_pubkey;
@@ -394,7 +394,7 @@ async fn an_aborted_session_signs_nothing() {
 /// key, nothing signs with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cosign_racing_an_abort_signs_only_if_it_comes_first() {
-	let (_pg, store) = store_with(Limits::default(), Coordinators::default()).await;
+	let (_db, store) = store_with(Limits::default(), Coordinators::default()).await;
 	for _ in 0..32 {
 		let created = store.create_session(1, owner()).unwrap();
 		let pk = created.session_pubkey;
@@ -426,7 +426,7 @@ async fn a_cosign_racing_an_abort_signs_only_if_it_comes_first() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn challenge_round_trip() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let c = Hex32([5u8; 32]);
 	let r = store.challenge(c);
 	assert!(r.verify(&store.identity_pubkey(), "test.example", c));
@@ -471,7 +471,7 @@ mod http {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn routes_and_status_codes() {
-		let (_pg, store) = store().await;
+		let (_db, store) = store().await;
 		let app = snot_cosignerd::api::router(store.clone());
 		let (s, info) = call(&app, "GET", "/api/v1/info", None).await;
 		assert_eq!(s, StatusCode::OK);
@@ -595,7 +595,7 @@ mod http {
 	async fn opening_a_session_holds_up_nobody_else() {
 		use futures_util::future::{Either, select};
 
-		let (_pg, store) = store().await;
+		let (_db, store) = store().await;
 		let app = snot_cosignerd::api::router(store.clone());
 		let many = serde_json::json!({"nb_nonces": 1024});
 		let open = std::pin::pin!(call(&app, "POST", "/api/v1/session", Some(many)));
@@ -615,7 +615,7 @@ mod http {
 	/// The whole ceremony over HTTP, as a coordinator runs it.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn cosign_signs_replays_and_attests() {
-		let (_pg, store) = store().await;
+		let (_db, store) = store().await;
 		let app = snot_cosignerd::api::router(store.clone());
 
 		let (s, created) = call(&app, "POST", "/api/v1/session", None).await;
@@ -670,7 +670,7 @@ mod http {
 	/// Only a cosign request is large. Everything else is read up to a few kilobytes.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn small_requests_have_a_small_body_limit() {
-		let (_pg, store) = store().await;
+		let (_db, store) = store().await;
 		let app = snot_cosignerd::api::router(store.clone());
 		let padding = " ".repeat(5000);
 
@@ -700,7 +700,7 @@ mod http {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn configured_limits() {
 		let limits = Limits { max_nonces: 2, max_cosign_body_bytes: 1024, ..Limits::default() };
-		let (_pg, store) = store_with(limits, Coordinators::default()).await;
+		let (_db, store) = store_with(limits, Coordinators::default()).await;
 		let app = snot_cosignerd::api::router(store.clone());
 
 		let (_, limits) = call(&app, "GET", "/api/v1/limits", None).await;
@@ -793,7 +793,7 @@ mod http {
 			allowed: vec![coordinator.public_key(), second.public_key()],
 			..Coordinators::default()
 		};
-		let (_pg, store) = store_with(Limits::default(), listed).await;
+		let (_db, store) = store_with(Limits::default(), listed).await;
 		let app = snot_cosignerd::api::router(store.clone());
 		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
 		let sign = |key: &Keypair, path: &str, body: &str| {
@@ -873,7 +873,7 @@ mod http {
 	/// session belongs to, so there is no session to open, or to sign with, without it.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn an_open_cosigner_serves_any_key_and_nobody_without_one() {
-		let (_pg, store) = store().await;
+		let (_db, store) = store().await;
 		let app = snot_cosignerd::api::router(store.clone());
 		let owner = Keypair::from_secret_bytes([8u8; 32]).unwrap();
 		let other = Keypair::from_secret_bytes([7u8; 32]).unwrap();
@@ -939,7 +939,7 @@ mod http {
 			allowed: vec![owner.public_key(), other.public_key()],
 			..Coordinators::default()
 		};
-		let (_pg, store) = store_with(Limits::default(), listed).await;
+		let (_db, store) = store_with(Limits::default(), listed).await;
 		let app = snot_cosignerd::api::router(store.clone());
 		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
 		let sign = |key: &Keypair, path: &str, body: &str| {
@@ -1010,7 +1010,7 @@ mod http {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn session_limit() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let pk = store.create_session(1, owner()).unwrap().session_pubkey;
 	store.create_session(1, owner()).unwrap();
 	store.create_session(1, owner()).unwrap();
@@ -1027,7 +1027,7 @@ async fn session_limit() {
 async fn a_session_past_its_ttl_does_not_sign() {
 	let ttl = Duration::from_millis(400);
 	let limits = Limits { session_ttl: ttl, ..Limits::default() };
-	let (_pg, store) = store_with(limits, Coordinators::default()).await;
+	let (_db, store) = store_with(limits, Coordinators::default()).await;
 	let late = store.create_session(1, owner()).unwrap();
 	let asked = store.create_session(1, owner()).unwrap();
 	let in_time = store.create_session(1, owner()).unwrap();
@@ -1055,16 +1055,15 @@ async fn a_session_past_its_ttl_does_not_sign() {
 	assert_eq!(again, sigs);
 }
 
-/// With the database gone, storing a signed session takes five seconds to fail. The sweeper
-/// must not spend that on every signed session in turn: the keys of sessions that expire
-/// meanwhile wait for its next pass to be deleted.
+/// With the database locked by another writer, storing a signed session takes five seconds to
+/// fail. The sweeper must not spend that on every signed session in turn: the keys of sessions
+/// that expire meanwhile wait for its next pass to be deleted.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_database_that_is_gone_does_not_hold_up_the_sweeper() {
-	let (pg, store) = store_with(Limits::default(), Coordinators::default()).await;
-	if !pg.owns_server() {
-		// A server this test did not start, and cannot stop.
-		return;
-	}
+async fn a_database_that_is_locked_does_not_hold_up_the_sweeper() {
+	use diesel::connection::SimpleConnection;
+	use diesel::{Connection, SqliteConnection};
+
+	let (db, store) = store_with(Limits::default(), Coordinators::default()).await;
 	for _ in 0..3 {
 		let s = store.create_session(1, owner()).unwrap();
 		let request = keyspend(s.session_pubkey, &s.nonces[0]);
@@ -1072,7 +1071,8 @@ async fn a_database_that_is_gone_does_not_hold_up_the_sweeper() {
 		store.cosign_blocking(&s.session_pubkey, &owner(), &request).unwrap();
 	}
 	store.create_session(1, owner()).unwrap();
-	drop(pg);
+	let mut locker = SqliteConnection::establish(db.path.to_str().unwrap()).unwrap();
+	locker.batch_execute("BEGIN IMMEDIATE").unwrap();
 
 	let started = Instant::now();
 	let aborted = store.expire(started + store.limits().session_ttl).await;
@@ -1080,11 +1080,13 @@ async fn a_database_that_is_gone_does_not_hold_up_the_sweeper() {
 	assert_eq!(aborted, 1, "the abandoned session's key is deleted");
 	assert!(took < Duration::from_secs(9), "one wait for the database, not three: {:?}", took);
 	assert_eq!(store.session_count(), 3, "it is forgotten, what signed is kept until stored");
+
+	locker.batch_execute("ROLLBACK").unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn expire_respects_the_ttl_and_the_state() {
-	let (_pg, store) = store().await;
+	let (_db, store) = store().await;
 	let ttl = store.limits().session_ttl;
 	let young = store.create_session(1, owner()).unwrap().session_pubkey;
 	let old = store.create_session(1, owner()).unwrap().session_pubkey;

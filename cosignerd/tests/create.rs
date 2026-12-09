@@ -3,8 +3,6 @@ use std::process::{Command, Stdio};
 
 use bitcoin::hex::FromHex;
 
-use snot_testing::TempPg;
-
 fn cosignerd(config: &Path, cmd: &str) -> Command {
 	let mut c = Command::new(env!("CARGO_BIN_EXE_cosignerd"));
 	c.arg("-C").arg(config).arg(cmd);
@@ -26,15 +24,14 @@ fn start_briefly(config: &Path) -> String {
 
 #[test]
 fn create_makes_the_data_dir_and_start_uses_it() {
-	let pg = TempPg::start();
 	let dir = std::env::temp_dir().join(format!("snot-create-{}", rand::random::<u32>()));
 	std::fs::create_dir_all(&dir).unwrap();
 	let data_dir = dir.join("data");
 	let config = dir.join("cosignerd.toml");
 	let toml = format!(
 		"data_dir = {:?}\ndomain = \"Init.Example\"\nlisten = \"127.0.0.1:3593\"\n\
-		database_url = {:?}\nallow_any_coordinator = true\n",
-		data_dir, pg.url,
+		allow_any_coordinator = true\n",
+		data_dir,
 	);
 	std::fs::write(&config, toml).unwrap();
 
@@ -50,6 +47,7 @@ fn create_makes_the_data_dir_and_start_uses_it() {
 	let well_known: serde_json::Value = serde_json::from_str(&well_known).unwrap();
 	assert_eq!(well_known["cosigner_pubkey"], identity.public_key().to_string());
 	assert_eq!(well_known["domain"], "init.example", "normalised, as the registry will ask for it");
+	assert!(data_dir.join("cosignerd.sqlite").exists(), "the database is in the data dir");
 	{
 		use std::os::unix::fs::PermissionsExt;
 		let mode = std::fs::metadata(data_dir.join("identity.key")).unwrap().permissions().mode();
@@ -102,8 +100,7 @@ fn start_without_an_identity_key_refuses_and_writes_nothing() {
 	std::fs::create_dir_all(&dir).unwrap();
 	let config = dir.join("cosignerd.toml");
 	let toml = format!(
-		"data_dir = {:?}\ndomain = \"nokey.example\"\ndatabase_url = \"postgres://unused\"\n\
-		allow_any_coordinator = true\n",
+		"data_dir = {:?}\ndomain = \"nokey.example\"\nallow_any_coordinator = true\n",
 		dir,
 	);
 	std::fs::write(&config, toml).unwrap();

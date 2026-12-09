@@ -63,7 +63,7 @@ async fn create(cfg: Config) -> anyhow::Result<()> {
 	let secret = rand::random();
 	let identity = Keypair::from_secret_bytes(secret).context("invalid secret key")?;
 	let store = Store::connect(
-		&cfg.database_url, identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
+		&cfg.database(), identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
 	).await.context("connecting to the database")?;
 	write_identity(&key_path, secret)?;
 
@@ -103,7 +103,7 @@ async fn start(cfg: Config) -> anyhow::Result<()> {
 	}
 	let identity = load_identity(&key_path)?;
 	let store = Store::connect(
-		&cfg.database_url, identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
+		&cfg.database(), identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
 	).await?;
 	let store = Arc::new(store);
 	tracing::info!("identity pubkey {}", store.identity_pubkey());

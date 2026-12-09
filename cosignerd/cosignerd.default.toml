@@ -1,11 +1,10 @@
 # Pass to cosignerd with -C. Every key can also be set as COSIGNERD_<KEY>, which wins over
 # the file. Optional values are commented out and show their default.
 
-# Holds the identity key and the well-known file.
+# Holds the identity key, the well-known file and the SQLite database, cosignerd.sqlite.
 data_dir = "/var/lib/cosignerd"
 domain = "example.com"
 #listen = "127.0.0.1:3540"
-database_url = "postgres://snot:secret@localhost/snot_cosigner"
 #session_ttl = "60s"
 #max_sessions = 1000
 # Nonces one session may ask for, which is the most sighashes it can sign.
