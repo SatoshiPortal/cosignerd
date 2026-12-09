@@ -59,3 +59,17 @@ generate-registry-client: dump-registry-openapi-schema
 _fix-client dir:
 	sed -i -e '/^serde_with = /d' -e '/^chrono = /d' {{dir}}/Cargo.toml
 	echo 'rustls-no-provider = ["reqwest/rustls-no-provider"]' >> {{dir}}/Cargo.toml
+
+# Build the Docker images that contrib/docker's compose files run.
+docker-build:
+	docker build -f contrib/docker/cosignerd/Dockerfile -t snot-cosignerd .
+	docker build -f contrib/docker/registryd/Dockerfile -t snot-registryd .
+
+# Start a cosigner and its PostgreSQL; set its environment in
+# contrib/docker/cosignerd/docker-compose.yml first.
+docker-up-cosignerd:
+	docker compose -f contrib/docker/cosignerd/docker-compose.yml up -d --build
+
+# Start a registry and its PostgreSQL.
+docker-up-registryd:
+	docker compose -f contrib/docker/registryd/docker-compose.yml up -d --build
