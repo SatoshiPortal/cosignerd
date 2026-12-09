@@ -3,7 +3,7 @@
 diesel::table! {
 	attestations (session_pubkey) {
 		session_pubkey -> Text,
-		payload -> Jsonb,
-		created_at -> Timestamptz,
+		payload -> Text,
+		created_at -> TimestamptzSqlite,
 	}
 }

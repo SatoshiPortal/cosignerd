@@ -16,15 +16,15 @@ use crate::store::Limits;
 
 pub const ENV_PREFIX: &str = "COSIGNERD_";
 
+const DATABASE_FILE: &str = "cosignerd.sqlite";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-	/// Holds the identity key and the well-known file.
+	/// Holds the identity key, the well-known file and the database.
 	pub data_dir: PathBuf,
 	pub listen: SocketAddr,
 	pub domain: String,
-	/// Postgres connection string, e.g. postgres://snot:secret@localhost/snot_cosigner
-	pub database_url: String,
 	#[serde(with = "duration")]
 	pub session_ttl: Duration,
 	pub max_sessions: usize,
@@ -50,7 +50,6 @@ impl Default for Config {
 			data_dir: PathBuf::new(),
 			listen: "127.0.0.1:3540".parse().unwrap(),
 			domain: String::new(),
-			database_url: String::new(),
 			session_ttl: limits.session_ttl,
 			max_sessions: limits.max_sessions,
 			max_nonces: limits.max_nonces,
@@ -63,6 +62,11 @@ impl Default for Config {
 }
 
 impl Config {
+	/// The SQLite database, in the data directory.
+	pub fn database(&self) -> PathBuf {
+		self.data_dir.join(DATABASE_FILE)
+	}
+
 	pub fn limits(&self) -> Limits {
 		Limits {
 			session_ttl: self.session_ttl,
@@ -95,11 +99,6 @@ pub fn load(file: &Path) -> Result<Config, figment::Error> {
 	if config.domain.is_empty() {
 		return Err(figment::Error::from(
 			"domain is required (config file or COSIGNERD_DOMAIN)",
-		));
-	}
-	if config.database_url.is_empty() {
-		return Err(figment::Error::from(
-			"database_url is required (config file or COSIGNERD_DATABASE_URL)",
 		));
 	}
 	// The domain is signed into every challenge answer, and the registry verifies those
@@ -172,7 +171,6 @@ mod test {
 				r#"
 					data_dir = "/var/lib/cosignerd"
 					domain = "file.example"
-					database_url = "postgres://file"
 					listen = "0.0.0.0:1000"
 					session_ttl = "10s"
 					max_sessions = 5
@@ -201,13 +199,14 @@ mod test {
 			);
 			assert_eq!(c.max_coordinator_clock_delta, Duration::from_secs(60), "default survives");
 			assert_eq!(c.data_dir, PathBuf::from("/var/lib/cosignerd"));
+			assert_eq!(c.database(), PathBuf::from("/var/lib/cosignerd/cosignerd.sqlite"));
 			Ok(())
 		});
 	}
 
 	fn with(jail: &mut figment::Jail, line: &str) -> Result<Config, figment::Error> {
 		jail.clear_env();
-		let base = "data_dir = \"d\"\ndatabase_url = \"postgres://x\"\n";
+		let base = "data_dir = \"d\"\n";
 		let domain = if line.starts_with("domain") { "" } else { "domain = \"a.example\"\n" };
 		let open = if line.contains("coordinator") { "" } else { "allow_any_coordinator = true\n" };
 		jail.create_file("c.toml", &format!("{}{}{}{}\n", base, domain, open, line))?;
@@ -263,7 +262,7 @@ mod test {
 			assert!(e.to_string().contains("choose one"), "{}", e);
 
 			jail.set_env("COSIGNERD_ALLOW_ANY_COORDINATOR", "true");
-			let without = "data_dir = \"d\"\ndomain = \"d\"\ndatabase_url = \"x\"\n";
+			let without = "data_dir = \"d\"\ndomain = \"d\"\n";
 			jail.create_file("env.toml", without)?;
 			assert!(load(Path::new("env.toml"))?.allow_any_coordinator);
 			Ok(())
@@ -271,14 +270,13 @@ mod test {
 	}
 
 	#[test]
-	fn file_data_dir_domain_and_database_url_are_required() {
+	fn file_data_dir_and_domain_are_required() {
 		figment::Jail::expect_with(|jail| {
 			jail.clear_env();
-			let all = "data_dir = \"d\"\ndomain = \"d\"\ndatabase_url = \"postgres://x\"\n\
-				allow_any_coordinator = true\n";
+			let all = "data_dir = \"d\"\ndomain = \"d\"\nallow_any_coordinator = true\n";
 			jail.create_file("all.toml", all)?;
 			assert_eq!(load(Path::new("all.toml"))?.domain, "d");
-			for key in ["data_dir", "domain", "database_url"] {
+			for key in ["data_dir", "domain"] {
 				let without: Vec<&str> = all.lines().filter(|l| !l.starts_with(key)).collect();
 				jail.create_file("without.toml", &without.join("\n"))?;
 				assert!(load(Path::new("without.toml")).is_err(), "{} is required", key);

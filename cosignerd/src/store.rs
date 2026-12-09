@@ -156,7 +156,7 @@ impl Drop for SigningGuard<'_> {
 
 /// Sessions and keys live in memory behind one mutex that is never held across an await, nor
 /// while a request is checked or signed.
-/// Attestations go to postgres; a signed session stays in memory until that write succeeded and
+/// Attestations go to the database; a signed session stays in memory until that write succeeded and
 /// its lifetime is over, so the exact cosign request can be replayed meanwhile.
 pub struct Store {
 	sessions: parking_lot::Mutex<HashMap<PublicKey, Session>>,
@@ -171,13 +171,13 @@ pub struct Store {
 
 impl Store {
 	pub async fn connect(
-		database_url: &str,
+		database: &std::path::Path,
 		identity: Keypair,
 		domain: String,
 		limits: Limits,
 		coordinators: Coordinators,
 	) -> Result<Store, StoreError> {
-		let db = Db::connect(database_url).await?;
+		let db = Db::connect(database).await?;
 		Ok(Store {
 			sessions: parking_lot::Mutex::new(HashMap::new()),
 			signing_done: parking_lot::Condvar::new(),

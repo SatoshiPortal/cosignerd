@@ -17,7 +17,19 @@ use snot_registry::health::{check_all, Watch};
 use snot_registry::verify::Verifier;
 use snot_registry::{AttestationVerdict, Cosigner, CosignerPage, RegisterRequest};
 
-use snot_testing::TempPg;
+use snot_testing::{TempDb, TempPg};
+
+/// The databases of one test: postgres for the registry, SQLite for the cosigners it checks.
+struct Dbs {
+	pg: TempPg,
+	cosigners: TempDb,
+}
+
+impl Dbs {
+	fn new() -> Dbs {
+		Dbs { pg: TempPg::start(), cosigners: TempDb::new() }
+	}
+}
 
 async fn serve(app: Router) -> SocketAddr {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -47,11 +59,11 @@ async fn domain_with(
 }
 
 /// A valid registrable domain: binds first so the store can sign for its own address.
-async fn domain_for_store(pg: &TempPg, seed: u8) -> (String, snot_protocol::secp::PublicKey) {
+async fn domain_for_store(dbs: &Dbs, seed: u8) -> (String, snot_protocol::secp::PublicKey) {
 	let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = probe.local_addr().unwrap();
 	drop(probe);
-	let s = store(pg, seed, &addr.to_string()).await;
+	let s = store(dbs, seed, &addr.to_string()).await;
 	let pk = s.identity_pubkey();
 	let app = Router::new().fallback_service(snot_cosignerd::api::router(s)).route(
 		"/.well-known/snot",
@@ -68,12 +80,12 @@ async fn domain(store: Arc<Store>, well_known: snot_protocol::secp::PublicKey) -
 	domain_with(store, well_known, None).await
 }
 
-/// Cosigner stores share the test database; their table is separate from the registry's.
-async fn store(pg: &TempPg, seed: u8, domain: &str) -> Arc<Store> {
+/// Cosigner stores share one SQLite database; the registry has its own postgres.
+async fn store(dbs: &Dbs, seed: u8, domain: &str) -> Arc<Store> {
 	let id = Keypair::from_secret_bytes([seed; 32]).unwrap();
 	Arc::new(
 		Store::connect(
-			&pg.url,
+			&dbs.cosigners.path,
 			id,
 			domain.into(),
 			Limits { max_sessions: 100, ..Limits::default() },
@@ -84,15 +96,15 @@ async fn store(pg: &TempPg, seed: u8, domain: &str) -> Arc<Store> {
 	)
 }
 
-async fn registry(pg: &TempPg, allow_insecure: bool) -> String {
-	let db = Db::connect(&pg.url).await.expect("connect and migrate");
+async fn registry(dbs: &Dbs, allow_insecure: bool) -> String {
+	let db = Db::connect(&dbs.pg.url).await.expect("connect and migrate");
 	let reg = Arc::new(Registry { db, verifier: Verifier::new(allow_insecure) });
 	format!("http://{}/api/v1/cosigner", serve(router(reg)).await)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn register_and_query() {
-	let pg = TempPg::start();
+	let dbs = Dbs::new();
 	let http = reqwest::Client::new();
 
 	// The domain is only known after binding, and the store signs challenges for its
@@ -100,7 +112,7 @@ async fn register_and_query() {
 	let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = probe.local_addr().unwrap();
 	drop(probe);
-	let good = store(&pg, 1, &addr.to_string()).await;
+	let good = store(&dbs, 1, &addr.to_string()).await;
 	let app = Router::new().fallback_service(snot_cosignerd::api::router(good.clone())).route(
 		"/.well-known/snot",
 		get({
@@ -114,7 +126,7 @@ async fn register_and_query() {
 	tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 	let good_domain = addr.to_string();
 
-	let reg = registry(&pg, true).await;
+	let reg = registry(&dbs, true).await;
 
 	let root = reg.trim_end_matches("/api/v1/cosigner").to_owned();
 	for path in [
@@ -186,7 +198,7 @@ async fn register_and_query() {
 	assert!(miss.cosigners.is_empty());
 
 	// Well-known advertises a key the domain does not control.
-	let other = store(&pg, 2, "other").await;
+	let other = store(&dbs, 2, "other").await;
 	let bad = RegisterRequest { pubkey: other.identity_pubkey(), domain: good_domain.clone() };
 	let resp = http.post(&reg).json(&bad).send().await.unwrap();
 	assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -200,7 +212,7 @@ async fn register_and_query() {
 	assert!(resp.text().await.unwrap().contains("challenge signature"));
 
 	// The cosigner signs for a different domain than the one being registered.
-	let wrong_domain_store = store(&pg, 3, "someone-else.example").await;
+	let wrong_domain_store = store(&dbs, 3, "someone-else.example").await;
 	let d = domain(wrong_domain_store.clone(), wrong_domain_store.identity_pubkey()).await;
 	let bad = RegisterRequest { pubkey: wrong_domain_store.identity_pubkey(), domain: d };
 	let resp = http.post(&reg).json(&bad).send().await.unwrap();
@@ -208,7 +220,7 @@ async fn register_and_query() {
 	assert!(resp.text().await.unwrap().contains("signature invalid"));
 
 	// Well-known file names a different domain than the one being registered.
-	let claimer = store(&pg, 4, "claimer").await;
+	let claimer = store(&dbs, 4, "claimer").await;
 	let d = domain_with(claimer.clone(), claimer.identity_pubkey(), Some("other.example".into()))
 		.await;
 	let bad = RegisterRequest { pubkey: claimer.identity_pubkey(), domain: d };
@@ -233,7 +245,7 @@ async fn register_and_query() {
 
 	// Pagination: two more valid cosigners, then walk pages of one.
 	for seed in [10u8, 11] {
-		let (d, pk) = domain_for_store(&pg, seed).await;
+		let (d, pk) = domain_for_store(&dbs, seed).await;
 		let req = RegisterRequest { pubkey: pk, domain: d };
 		let resp = http.post(&reg).json(&req).send().await.unwrap();
 		assert_eq!(resp.status(), StatusCode::OK, "{}", resp.text().await.unwrap());
@@ -266,7 +278,7 @@ async fn register_and_query() {
 	assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
 	// A strict registry refuses loopback before touching the network.
-	let strict = registry(&pg, false).await;
+	let strict = registry(&dbs, false).await;
 	let resp = http.post(&strict).json(&req).send().await.unwrap();
 	assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 	assert!(resp.text().await.unwrap().contains("private or loopback"));
@@ -274,11 +286,11 @@ async fn register_and_query() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_and_start_read_the_config_file() {
-	let pg = TempPg::start();
+	let dbs = Dbs::new();
 	let dir = std::env::temp_dir().join(format!("snot-registry-{}", rand::random::<u32>()));
 	std::fs::create_dir_all(&dir).unwrap();
 	let config = dir.join("registryd.toml");
-	let toml = format!("listen = \"127.0.0.1:3595\"\ndatabase_url = {:?}\n", pg.url);
+	let toml = format!("listen = \"127.0.0.1:3595\"\ndatabase_url = {:?}\n", dbs.pg.url);
 	std::fs::write(&config, toml).unwrap();
 	let bin = env!("CARGO_BIN_EXE_registryd");
 
@@ -306,13 +318,13 @@ async fn create_and_start_read_the_config_file() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn health_job_marks_live_and_dead_cosigners() {
-	let pg = TempPg::start();
-	let db = Db::connect(&pg.url).await.expect("connect and migrate");
+	let dbs = Dbs::new();
+	let db = Db::connect(&dbs.pg.url).await.expect("connect and migrate");
 	let reg = Registry { db: db.clone(), verifier: Verifier::new(true) };
 
 	// Inserted directly: the health job does not care how a row got there.
-	let (live_domain, live_pk) = domain_for_store(&pg, 21).await;
-	let dead_pk = store(&pg, 22, "dead").await.identity_pubkey();
+	let (live_domain, live_pk) = domain_for_store(&dbs, 21).await;
+	let dead_pk = store(&dbs, 22, "dead").await.identity_pubkey();
 	for (domain, pubkey) in [(live_domain.clone(), live_pk), ("127.0.0.1:1".to_string(), dead_pk)] {
 		db.upsert(&snot_registry::db::NewCosigner { pubkey, domain }).await.unwrap();
 	}
@@ -340,20 +352,20 @@ async fn health_job_marks_live_and_dead_cosigners() {
 const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// A registry with its database, and no API: the health job is called by the test.
-async fn watched(pg: &TempPg) -> (Db, Registry) {
-	let db = Db::connect(&pg.url).await.expect("connect and migrate");
+async fn watched(dbs: &Dbs) -> (Db, Registry) {
+	let db = Db::connect(&dbs.pg.url).await.expect("connect and migrate");
 	(db.clone(), Registry { db, verifier: Verifier::new(true) })
 }
 
 /// A cosigner as `domain_for_store` makes one, that fails its checks while the switch is set.
 async fn domain_with_switch(
-	pg: &TempPg,
+	dbs: &Dbs,
 	seed: u8,
 ) -> (String, snot_protocol::secp::PublicKey, Arc<AtomicBool>) {
 	let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = probe.local_addr().unwrap();
 	drop(probe);
-	let s = store(pg, seed, &addr.to_string()).await;
+	let s = store(dbs, seed, &addr.to_string()).await;
 	let pk = s.identity_pubkey();
 	let down = Arc::new(AtomicBool::new(false));
 	let switch = down.clone();
@@ -373,8 +385,8 @@ async fn domain_with_switch(
 }
 
 /// A cosigner nobody answers for, registered all the same.
-async fn dead_cosigner(pg: &TempPg, db: &Db, seed: u8) -> snot_protocol::secp::PublicKey {
-	let pubkey = store(pg, seed, "dead").await.identity_pubkey();
+async fn dead_cosigner(dbs: &Dbs, db: &Db, seed: u8) -> snot_protocol::secp::PublicKey {
+	let pubkey = store(dbs, seed, "dead").await.identity_pubkey();
 	let domain = "127.0.0.1:1".to_string();
 	db.upsert(&snot_registry::db::NewCosigner { pubkey, domain }).await.unwrap();
 	pubkey
@@ -383,9 +395,9 @@ async fn dead_cosigner(pg: &TempPg, db: &Db, seed: u8) -> snot_protocol::secp::P
 /// As if `days` had gone by: every date the registry keeps of a cosigner is that much older.
 /// Only the database ages. A `Watch` holds a date while no cosigner passes, so this is for
 /// after a pass in which one passed, or before a new `Watch`.
-async fn days_pass(pg: &TempPg, days: u32) {
+async fn days_pass(dbs: &Dbs, days: u32) {
 	let (client, connection) =
-		tokio_postgres::connect(&pg.url, tokio_postgres::NoTls).await.unwrap();
+		tokio_postgres::connect(&dbs.pg.url, tokio_postgres::NoTls).await.unwrap();
 	tokio::spawn(connection);
 	let older = |column: &str| format!("{column} = {column} - interval '{days} days'");
 	let dates = ["registered_at", "updated_at", "checked_at", "healthy_at", "unhealthy_since"];
@@ -399,19 +411,19 @@ async fn listed(db: &Db) -> Vec<snot_protocol::secp::PublicKey> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cosigner_is_removed_for_the_time_it_was_seen_failing() {
-	let pg = TempPg::start();
-	let (db, reg) = watched(&pg).await;
-	let (live_domain, live) = domain_for_store(&pg, 41).await;
+	let dbs = Dbs::new();
+	let (db, reg) = watched(&dbs).await;
+	let (live_domain, live) = domain_for_store(&dbs, 41).await;
 	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
-	let dead = dead_cosigner(&pg, &db, 42).await;
+	let dead = dead_cosigner(&dbs, &db, 42).await;
 	let mut watch = Watch::default();
 
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
-	days_pass(&pg, 6).await;
+	days_pass(&dbs, 6).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
 	assert!(listed(&db).await.contains(&dead), "six days are not a week");
 
-	days_pass(&pg, 2).await;
+	days_pass(&dbs, 2).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
 	assert_eq!(listed(&db).await, vec![live]);
 }
@@ -421,22 +433,22 @@ async fn a_cosigner_is_removed_for_the_time_it_was_seen_failing() {
 /// check it ran when it came back.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_time_a_registry_was_stopped_counts_against_nobody() {
-	let pg = TempPg::start();
-	let (db, reg) = watched(&pg).await;
-	let (live_domain, live) = domain_for_store(&pg, 43).await;
+	let dbs = Dbs::new();
+	let (db, reg) = watched(&dbs).await;
+	let (live_domain, live) = domain_for_store(&dbs, 43).await;
 	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
-	let (late_domain, late, late_is_down) = domain_with_switch(&pg, 44).await;
+	let (late_domain, late, late_is_down) = domain_with_switch(&dbs, 44).await;
 	db.upsert(&snot_registry::db::NewCosigner { pubkey: late, domain: late_domain }).await.unwrap();
-	let dead = dead_cosigner(&pg, &db, 45).await;
+	let dead = dead_cosigner(&dbs, &db, 45).await;
 
 	// The registry sees one cosigner fail for a day, and is stopped.
 	let mut watch = Watch::default();
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
-	days_pass(&pg, 1).await;
+	days_pass(&dbs, 1).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
 
 	// Eight days later it is started, at a moment another cosigner does not answer.
-	days_pass(&pg, 8).await;
+	days_pass(&dbs, 8).await;
 	late_is_down.store(true, Ordering::SeqCst);
 	let mut watch = Watch::default();
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 1));
@@ -446,10 +458,10 @@ async fn the_time_a_registry_was_stopped_counts_against_nobody() {
 	late_is_down.store(false, Ordering::SeqCst);
 
 	// The day it was seen failing before still counts: six more make a week.
-	days_pass(&pg, 5).await;
+	days_pass(&dbs, 5).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
 	assert!(listed(&db).await.contains(&dead), "six days seen failing");
-	days_pass(&pg, 2).await;
+	days_pass(&dbs, 2).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 2));
 	let all = listed(&db).await;
 	assert!(!all.contains(&dead) && all.contains(&live) && all.contains(&late), "{:?}", all);
@@ -459,16 +471,16 @@ async fn the_time_a_registry_was_stopped_counts_against_nobody() {
 /// once that had lasted for `max_unhealthy_duration`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_registry_that_reaches_nobody_removes_nobody() {
-	let pg = TempPg::start();
-	let (db, reg) = watched(&pg).await;
-	let (live_domain, live, live_is_down) = domain_with_switch(&pg, 46).await;
+	let dbs = Dbs::new();
+	let (db, reg) = watched(&dbs).await;
+	let (live_domain, live, live_is_down) = domain_with_switch(&dbs, 46).await;
 	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
-	let dead = dead_cosigner(&pg, &db, 47).await;
+	let dead = dead_cosigner(&dbs, &db, 47).await;
 	let mut watch = Watch::default();
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
 
 	// Eight days in which nobody passed, as far as this registry can tell.
-	days_pass(&pg, 8).await;
+	days_pass(&dbs, 8).await;
 	live_is_down.store(true, Ordering::SeqCst);
 	for _ in 0..2 {
 		assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 0));
@@ -484,10 +496,10 @@ async fn a_registry_that_reaches_nobody_removes_nobody() {
 	assert!(listed(&db).await.contains(&dead));
 
 	// From here its days count again.
-	days_pass(&pg, 6).await;
+	days_pass(&dbs, 6).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
 	assert!(listed(&db).await.contains(&dead), "six days seen failing");
-	days_pass(&pg, 2).await;
+	days_pass(&dbs, 2).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
 	assert_eq!(listed(&db).await, vec![live]);
 }
@@ -496,16 +508,16 @@ async fn a_registry_that_reaches_nobody_removes_nobody() {
 /// had dealt with before it stopped. A cosigner is not failing since a time yet to come.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_time_unseen_is_taken_off_once() {
-	let pg = TempPg::start();
-	let (db, reg) = watched(&pg).await;
-	let (live_domain, live, live_is_down) = domain_with_switch(&pg, 51).await;
+	let dbs = Dbs::new();
+	let (db, reg) = watched(&dbs).await;
+	let (live_domain, live, live_is_down) = domain_with_switch(&dbs, 51).await;
 	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
-	let dead = dead_cosigner(&pg, &db, 52).await;
+	let dead = dead_cosigner(&dbs, &db, 52).await;
 	let mut watch = Watch::default();
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
 
 	// Eight days of reaching nobody, and a restart in that state.
-	days_pass(&pg, 8).await;
+	days_pass(&dbs, 8).await;
 	live_is_down.store(true, Ordering::SeqCst);
 	for _ in 0..2 {
 		assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 0));
@@ -516,10 +528,10 @@ async fn a_time_unseen_is_taken_off_once() {
 	// It sees again, and from here a week of failing is a week.
 	live_is_down.store(false, Ordering::SeqCst);
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
-	days_pass(&pg, 6).await;
+	days_pass(&dbs, 6).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
 	assert!(listed(&db).await.contains(&dead), "six days seen failing");
-	days_pass(&pg, 2).await;
+	days_pass(&dbs, 2).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (2, 1));
 	assert_eq!(listed(&db).await, vec![live]);
 }
@@ -528,20 +540,20 @@ async fn a_time_unseen_is_taken_off_once() {
 /// check.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_that_passes_ends_the_failing() {
-	let pg = TempPg::start();
-	let (db, reg) = watched(&pg).await;
-	let (live_domain, live) = domain_for_store(&pg, 48).await;
+	let dbs = Dbs::new();
+	let (db, reg) = watched(&dbs).await;
+	let (live_domain, live) = domain_for_store(&dbs, 48).await;
 	db.upsert(&snot_registry::db::NewCosigner { pubkey: live, domain: live_domain }).await.unwrap();
-	let (flaky_domain, flaky, flaky_is_down) = domain_with_switch(&pg, 49).await;
+	let (flaky_domain, flaky, flaky_is_down) = domain_with_switch(&dbs, 49).await;
 	let domain = flaky_domain;
 	db.upsert(&snot_registry::db::NewCosigner { pubkey: flaky, domain }).await.unwrap();
-	let dead = dead_cosigner(&pg, &db, 50).await;
+	let dead = dead_cosigner(&dbs, &db, 50).await;
 
 	// Two cosigners fail for six days.
 	flaky_is_down.store(true, Ordering::SeqCst);
 	let mut watch = Watch::default();
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 1));
-	days_pass(&pg, 6).await;
+	days_pass(&dbs, 6).await;
 
 	// One passes a check of the job. The other is inserted as a registration that passed
 	// would insert it.
@@ -552,7 +564,7 @@ async fn a_check_that_passes_ends_the_failing() {
 
 	// Both fail again, and two days later neither has failed for eight.
 	flaky_is_down.store(true, Ordering::SeqCst);
-	days_pass(&pg, 2).await;
+	days_pass(&dbs, 2).await;
 	assert_eq!(check_all(&reg, WEEK, &mut watch).await.unwrap(), (3, 1));
 	let all = listed(&db).await;
 	assert!(all.contains(&flaky) && all.contains(&dead), "{:?}", all);
@@ -561,9 +573,9 @@ async fn a_check_that_passes_ends_the_failing() {
 /// A domain answers with whatever its owner likes. The registry reads a bounded part of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_too_large_is_not_read() {
-	let pg = TempPg::start();
+	let dbs = Dbs::new();
 	let http = reqwest::Client::new();
-	let reg = registry(&pg, true).await;
+	let reg = registry(&dbs, true).await;
 	let pubkey = Keypair::from_secret_bytes([31u8; 32]).unwrap().public_key();
 
 	// With a length that says so, and without one and without an end.
@@ -610,9 +622,9 @@ async fn an_answer_too_large_is_not_read() {
 async fn a_redirect_is_not_followed() {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
-	let pg = TempPg::start();
+	let dbs = Dbs::new();
 	let http = reqwest::Client::new();
-	let reg = registry(&pg, true).await;
+	let reg = registry(&dbs, true).await;
 	let pubkey = Keypair::from_secret_bytes([33u8; 32]).unwrap().public_key();
 
 	let visits = Arc::new(AtomicUsize::new(0));
@@ -643,9 +655,9 @@ async fn a_redirect_is_not_followed() {
 async fn registrations_in_flight_are_bounded() {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
-	let pg = TempPg::start();
+	let dbs = Dbs::new();
 	let http = reqwest::Client::new();
-	let reg = registry(&pg, true).await;
+	let reg = registry(&dbs, true).await;
 	let pubkey = Keypair::from_secret_bytes([32u8; 32]).unwrap().public_key();
 
 	// A domain that holds every request until the test lets go.
@@ -698,9 +710,9 @@ async fn registrations_in_flight_are_bounded() {
 /// A request that does not parse gets the API's error body, not axum's plain-text rejection.
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_requests_get_an_error_body() {
-	let pg = TempPg::start();
+	let dbs = Dbs::new();
 	let http = reqwest::Client::new();
-	let reg = registry(&pg, true).await;
+	let reg = registry(&dbs, true).await;
 	let verify = reg.replace("/api/v1/cosigner", "/api/v1/attestation/verify");
 
 	let requests = [
@@ -752,14 +764,14 @@ async fn generated_client_registers_lists_and_verifies() {
 	use snot_registry_client::apis::{default_api, Error};
 	use snot_registry_client::apis::default_api::ListCosignersError;
 
-	let pg = TempPg::start();
-	let reg = registry(&pg, true).await;
+	let dbs = Dbs::new();
+	let reg = registry(&dbs, true).await;
 	let config = Configuration {
 		base_path: reg.trim_end_matches("/api/v1/cosigner").to_owned(),
 		..Configuration::default()
 	};
 
-	let (domain, pubkey) = domain_for_store(&pg, 20).await;
+	let (domain, pubkey) = domain_for_store(&dbs, 20).await;
 	let req = RegisterRequest { pubkey, domain: domain.clone() };
 	let cosigner = default_api::register_cosigner(&config, req).await.unwrap();
 	assert_eq!(cosigner.domain, domain);

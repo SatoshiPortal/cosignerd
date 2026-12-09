@@ -105,8 +105,8 @@ up the last.
 
 ## Running a cosigner
 
-A cosigner needs a domain, TLS in front of it and a PostgreSQL database. The
-cosigner itself speaks plain HTTP.
+A cosigner needs a domain and TLS in front of it. It keeps its data, an SQLite
+database included, in `data_dir`. The cosigner itself speaks plain HTTP.
 
 Write a config file from `cosignerd/cosignerd.default.toml`, then create the
 cosigner. This sets up the database and writes a fresh identity key and
