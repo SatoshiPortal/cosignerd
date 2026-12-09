@@ -76,6 +76,9 @@ pub(super) async fn create_session(
 	let header = coordinators.read_header(&headers, SystemTime::now())?;
 	let owner =
 		coordinators.authenticate(&header, &store.domain, "POST", "/api/v1/session", &body)?;
+	if !store.record_session_create_signature(&header.signature) {
+		return Err(Error(StatusCode::UNAUTHORIZED, "replayed coordinator signature".into()));
+	}
 	let request = if body.iter().all(u8::is_ascii_whitespace) {
 		CreateSession { nb_nonces: 1, refresh_v1: None }
 	} else {
@@ -166,10 +169,11 @@ pub(super) async fn cosign(
 	request: Request,
 ) -> Result<Json<CosignResponse>, Error> {
 	let pk = parse_pubkey(&session_pubkey)?;
-	// Before the body only the header can be read, not verified. Naming the coordinator that
-	// opened the session is what it takes to have the body read.
+	// Only check header syntax/clock skew and that the session exists before reading
+	// the body — never check session ownership until the signature over the body verifies.
 	let header = store.coordinators().read_header(request.headers(), SystemTime::now())?;
-	store.check_cosign(&pk, &header.coordinator_pubkey)?;
+	store.check_cosign_session_exists(&pk)?;
+	let _slot = store.acquire_cosign_slot().await?;
 	let body = Bytes::from_request(request, &store).await?;
 	let path = format!("/api/v1/session/{}/cosign", session_pubkey);
 	// Hashing, parsing and checking megabytes takes far longer than an async thread should be
