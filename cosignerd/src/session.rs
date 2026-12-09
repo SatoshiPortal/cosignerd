@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use snot_protocol::attestation::SnotOutputKeyAttestation;
 use snot_protocol::protocol::StateName;
+use snot_protocol::refresh::{RefreshAttempt, RefreshCommitment};
 use snot_protocol::secp::ffi::MUSIG_SECNONCE_SIZE;
 use snot_protocol::secp::musig::{
 	new_nonce_pair, AggregatedNonce, KeyAggCache, PartialSignature, PublicNonce, SecretNonce,
@@ -213,6 +214,18 @@ impl Session {
 
 	pub fn pubkey(&self) -> PublicKey {
 		self.pubkey
+	}
+
+	pub fn refresh_commitment(
+		&self, attempt: RefreshAttempt, identity: &Keypair,
+	) -> Result<RefreshCommitment, SessionError> {
+		match &self.state {
+			State::Created { secrets, pubnonces } => Ok(RefreshCommitment::sign(
+				attempt, self.owner, identity, &secrets.key, pubnonces,
+			)),
+			State::Poisoned => Err(SessionError::Poisoned),
+			_ => Err(SessionError::Finished),
+		}
 	}
 
 	/// A session that is signing has no answer yet, so it is still `created` to who asks.

@@ -494,6 +494,17 @@
             "description": "How many sighashes this session may sign at most, capped at the cosigner's `max_nonces`.",
             "default": 1,
             "minimum": 1
+          },
+          "refresh_v1": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RefreshAttempt",
+                "description": "Request a portable commitment to this particular refresh attempt."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -552,6 +563,43 @@
         "description": "MuSig2 public nonce, 66 bytes as hex.",
         "pattern": "^[0-9a-f]{132}$"
       },
+      "RefreshAttempt": {
+        "type": "object",
+        "required": [
+          "genesis_hash",
+          "attempt_id"
+        ],
+        "properties": {
+          "attempt_id": {
+            "$ref": "#/components/schemas/Hex32",
+            "description": "A fresh, random 32-byte identifier for each attempt, including retries."
+          },
+          "genesis_hash": {
+            "$ref": "#/components/schemas/Hex32",
+            "description": "Consensus byte order of the chain's genesis block hash."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RefreshCommitment": {
+        "type": "object",
+        "required": [
+          "nonce_digest",
+          "identity_signature",
+          "session_signature"
+        ],
+        "properties": {
+          "identity_signature": {
+            "$ref": "#/components/schemas/SchnorrSignature"
+          },
+          "nonce_digest": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "session_signature": {
+            "$ref": "#/components/schemas/SchnorrSignature"
+          }
+        }
+      },
       "SchnorrSignature": {
         "type": "string",
         "description": "BIP340 signature, 64 bytes as hex.",
@@ -570,6 +618,17 @@
               "$ref": "#/components/schemas/PublicNonce"
             },
             "description": "`nb_nonces` MuSig2 public nonces. Nonce `i` signs `sigs[i]` of the cosign request."
+          },
+          "refresh_v1": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RefreshCommitment",
+                "description": "Present when the request included refresh_v1."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "session_pubkey": {
             "$ref": "#/components/schemas/PublicKey",

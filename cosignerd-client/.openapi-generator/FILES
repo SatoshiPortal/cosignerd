@@ -11,6 +11,8 @@ docs/CreateSession.md
 docs/ErrorResponse.md
 docs/IdentityApi.md
 docs/Info.md
+docs/RefreshAttempt.md
+docs/RefreshCommitment.md
 docs/SessionApi.md
 docs/SessionCreated.md
 docs/SessionLimits.md
@@ -36,6 +38,8 @@ src/models/create_session.rs
 src/models/error_response.rs
 src/models/info.rs
 src/models/mod.rs
+src/models/refresh_attempt.rs
+src/models/refresh_commitment.rs
 src/models/session_created.rs
 src/models/session_limits.rs
 src/models/session_status.rs
