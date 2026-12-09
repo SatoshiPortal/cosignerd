@@ -36,7 +36,5 @@ EXPOSE 3540
 HEALTHCHECK --interval=10s --timeout=3s \
 	CMD curl -fsS -o /dev/null 'http://127.0.0.1:3540/api/v1/info' || exit 1
 
-# Run `create` once with the data volume mounted. `start` refuses to run without the identity
-# key, so a lost volume can't quietly become a new cosigner.
+# The first start makes the identity key in the data volume: a new volume is a new cosigner.
 ENTRYPOINT ["/usr/local/bin/cosignerd", "-C", "/etc/cosignerd/cosignerd.toml"]
-CMD ["start"]

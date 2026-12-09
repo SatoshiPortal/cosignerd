@@ -108,20 +108,18 @@ up the last.
 A cosigner needs a domain and TLS in front of it. It keeps its data, an SQLite
 database included, in `data_dir`. The cosigner itself speaks plain HTTP.
 
-Write a config file from `cosignerd/cosignerd.default.toml`, then create the
-cosigner. This sets up the database and writes a fresh identity key and
-`.well-known/snot` into `data_dir`. It refuses to run twice, since a new key
-would be a new cosigner:
+Write a config file from `cosignerd/cosignerd.default.toml` and run it:
 
 ```sh
-cosignerd -C cosignerd.toml create
+cosignerd -C cosignerd.toml
 ```
 
-Start it:
-
-```sh
-cosignerd -C cosignerd.toml start
-```
+The first start makes a fresh identity key, `identity.key` in `data_dir`, and
+logs its pubkey. Keep that file: a new key is a new cosigner, which the
+registry and clients do not know. To supply the key yourself instead, e.g. from
+a secrets manager, point `identity_key_file` at a file holding 32 bytes of hex,
+readable only by the cosigner. A key file named that way is never made, so a
+missing one stops the cosigner rather than replacing its identity.
 
 Put a TLS proxy on `cosigner.example.com` that forwards `/api/v1` and
 `/.well-known/snot` to the cosigner. The registry fetches both over https

@@ -1,8 +1,12 @@
 # Pass to cosignerd with -C. Every key can also be set as COSIGNERD_<KEY>, which wins over
 # the file. Optional values are commented out and show their default.
 
-# Holds the identity key, the well-known file and the SQLite database, cosignerd.sqlite.
+# Holds the SQLite database, cosignerd.sqlite, and the identity key, which the first start
+# makes as identity.key.
 data_dir = "/var/lib/cosignerd"
+# Read the identity key, 32 bytes of hex, from this file instead. It is never made: a missing
+# file is an error. Only the cosigner may be able to read it.
+#identity_key_file = "/run/secrets/cosignerd-identity.key"
 domain = "example.com"
 #listen = "127.0.0.1:3540"
 #session_ttl = "60s"

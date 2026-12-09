@@ -18,11 +18,18 @@ pub const ENV_PREFIX: &str = "COSIGNERD_";
 
 const DATABASE_FILE: &str = "cosignerd.sqlite";
 
+/// The identity key's file in `data_dir` when `identity_key_file` is not set.
+pub const DEFAULT_IDENTITY_KEY_FILE: &str = "identity.key";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-	/// Holds the identity key, the well-known file and the database.
+	/// Holds the database, and the identity key unless `identity_key_file` puts it elsewhere.
 	pub data_dir: PathBuf,
+	/// The identity key, 32 bytes of hex readable by nobody else. Without this it is
+	/// `identity.key` in `data_dir`, made on first start. A file named here is never made: a
+	/// missing one is an error.
+	pub identity_key_file: Option<PathBuf>,
 	pub listen: SocketAddr,
 	pub domain: String,
 	#[serde(with = "duration")]
@@ -48,6 +55,7 @@ impl Default for Config {
 		let coordinators = Coordinators::default();
 		Config {
 			data_dir: PathBuf::new(),
+			identity_key_file: None,
 			listen: "127.0.0.1:3540".parse().unwrap(),
 			domain: String::new(),
 			session_ttl: limits.session_ttl,
@@ -65,6 +73,14 @@ impl Config {
 	/// The SQLite database, in the data directory.
 	pub fn database(&self) -> PathBuf {
 		self.data_dir.join(DATABASE_FILE)
+	}
+
+	/// Where the identity key is read from, and whether a first run may make it there.
+	pub fn identity_key_path(&self) -> (PathBuf, bool) {
+		match &self.identity_key_file {
+			Some(path) => (path.clone(), false),
+			None => (self.data_dir.join(DEFAULT_IDENTITY_KEY_FILE), true),
+		}
 	}
 
 	pub fn limits(&self) -> Limits {
@@ -211,6 +227,19 @@ mod test {
 		let open = if line.contains("coordinator") { "" } else { "allow_any_coordinator = true\n" };
 		jail.create_file("c.toml", &format!("{}{}{}{}\n", base, domain, open, line))?;
 		load(Path::new("c.toml"))
+	}
+
+	#[test]
+	fn the_identity_key_defaults_to_one_made_in_data_dir() {
+		figment::Jail::expect_with(|jail| {
+			let c = with(jail, "")?;
+			assert_eq!(c.identity_key_path(), (PathBuf::from("d/identity.key"), true));
+			let c = with(jail, "identity_key_file = \"/run/secrets/key\"")?;
+			assert_eq!(c.identity_key_path(), (PathBuf::from("/run/secrets/key"), false));
+			jail.set_env("COSIGNERD_IDENTITY_KEY_FILE", "/env/key");
+			assert_eq!(load(Path::new("c.toml"))?.identity_key_path().0, PathBuf::from("/env/key"));
+			Ok(())
+		});
 	}
 
 	#[test]

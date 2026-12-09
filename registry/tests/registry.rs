@@ -285,7 +285,7 @@ async fn register_and_query() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn create_and_start_read_the_config_file() {
+async fn the_daemon_reads_the_config_file() {
 	let dbs = Dbs::new();
 	let dir = std::env::temp_dir().join(format!("snot-registry-{}", rand::random::<u32>()));
 	std::fs::create_dir_all(&dir).unwrap();
@@ -294,14 +294,8 @@ async fn create_and_start_read_the_config_file() {
 	std::fs::write(&config, toml).unwrap();
 	let bin = env!("CARGO_BIN_EXE_registryd");
 
-	let out = std::process::Command::new(bin)
-		.arg("-C").arg(&config).arg("create")
-		.output()
-		.unwrap();
-	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-
 	let mut child = std::process::Command::new(bin)
-		.arg("-C").arg(&config).arg("start")
+		.arg("-C").arg(&config)
 		.stdout(std::process::Stdio::piped())
 		.stderr(std::process::Stdio::piped())
 		.spawn()
