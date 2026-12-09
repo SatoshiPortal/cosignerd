@@ -264,7 +264,7 @@ async fn while_a_session_signs_the_others_are_served() {
 
 	// Every one of these takes the lock on all sessions.
 	assert_eq!(store.status(&pk).await.unwrap().state, StateName::Created, "no answer yet");
-	store.check_cosign(&pk, &owner()).unwrap();
+	store.check_cosign_session_exists(&pk).unwrap();
 	let other = store.create_session(1, owner()).unwrap();
 	let other_request = keyspend(other.session_pubkey, &other.nonces[0]);
 	store.cosign(&other.session_pubkey, &owner(), &other_request).await.unwrap();
@@ -376,7 +376,7 @@ async fn an_aborted_session_signs_nothing() {
 	assert_eq!(store.session_count(), 0, "it no longer counts toward max_sessions");
 	assert!(matches!(store.status(&pk).await, Err(StoreError::NotFound)));
 	assert!(matches!(store.cosign(&pk, &owner(), &request).await, Err(StoreError::NotFound)));
-	assert!(matches!(store.check_cosign(&pk, &owner()), Err(StoreError::NotFound)));
+	assert!(matches!(store.check_cosign_session_exists(&pk), Err(StoreError::NotFound)));
 	assert!(!store.abort(&pk, &owner()), "nothing left to end");
 	assert!(!store.abort(&store.identity_pubkey(), &owner()), "no such session");
 
@@ -1046,7 +1046,7 @@ async fn a_session_past_its_ttl_does_not_sign() {
 	assert!(!store.abort(&late.session_pubkey, &owner()), "it expired, nothing left to end");
 
 	// The check a handler makes before it reads a body says the same, and deletes the key.
-	let refused = store.check_cosign(&asked.session_pubkey, &owner());
+	let refused = store.check_cosign_session_exists(&asked.session_pubkey);
 	assert!(matches!(refused, Err(StoreError::Session(SessionError::Finished))));
 	assert_eq!(store.status(&asked.session_pubkey).await.unwrap().state, StateName::Aborted);
 

@@ -9,7 +9,8 @@ use snot_protocol::protocol::{
 	CosignRequest, SessionCreated, SessionLimits, SessionStatus, StateName,
 };
 use snot_protocol::secp::musig::PartialSignature;
-use snot_protocol::secp::{Keypair, PublicKey};
+use snot_protocol::secp::{schnorr, Keypair, PublicKey};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::Coordinators;
 use crate::db::{Db, DbError};
@@ -155,6 +156,32 @@ impl Drop for SigningGuard<'_> {
 	}
 }
 
+/// Maximum number of concurrent large `/cosign` body reads/verifications in flight.
+const MAX_CONCURRENT_COSIGNS: usize = 8;
+
+/// Maximum number of session-creation signatures retained in the replay cache.
+const MAX_REPLAY_ENTRIES: usize = 16_384;
+
+/// Bounded replay cache for `POST /api/v1/session` coordinator signatures.
+struct ReplayCache {
+	entries: HashMap<[u8; 64], Instant>,
+}
+
+impl ReplayCache {
+	fn new() -> Self {
+		Self { entries: HashMap::new() }
+	}
+
+	fn record(&mut self, sig_bytes: [u8; 64], now: Instant, ttl: Duration) -> bool {
+		self.entries.retain(|_, expires_at| *expires_at > now);
+		if self.entries.contains_key(&sig_bytes) || self.entries.len() >= MAX_REPLAY_ENTRIES {
+			return false;
+		}
+		self.entries.insert(sig_bytes, now + ttl);
+		true
+	}
+}
+
 /// Sessions and keys live in memory behind one mutex that is never held across an await, nor
 /// while a request is checked or signed.
 /// Attestations go to postgres; a signed session stays in memory until that write succeeded and
@@ -163,6 +190,8 @@ pub struct Store {
 	sessions: parking_lot::Mutex<HashMap<PublicKey, Session>>,
 	/// Told whenever a session that was signing no longer is.
 	signing_done: parking_lot::Condvar,
+	session_create_replays: parking_lot::Mutex<ReplayCache>,
+	cosign_slots: std::sync::Arc<Semaphore>,
 	db: Db,
 	identity: Keypair,
 	pub domain: String,
@@ -182,6 +211,8 @@ impl Store {
 		Ok(Store {
 			sessions: parking_lot::Mutex::new(HashMap::new()),
 			signing_done: parking_lot::Condvar::new(),
+			session_create_replays: parking_lot::Mutex::new(ReplayCache::new()),
+			cosign_slots: std::sync::Arc::new(Semaphore::new(MAX_CONCURRENT_COSIGNS)),
 			db,
 			identity,
 			domain,
@@ -242,19 +273,27 @@ impl Store {
 		Ok(created)
 	}
 
-	/// Whether a cosign for `pk` by `caller` can succeed, cheap enough to ask before its body is
-	/// read: the session is in memory, `caller` opened it, and it either still holds its key or
-	/// can replay its answer.
-	///
-	/// `caller` is who the request says it is from; nothing is verified before the body. That
-	/// is enough to turn away everyone who does not name the owner.
-	pub fn check_cosign(
-		&self,
-		pk: &PublicKey,
-		caller: &PublicKey,
-	) -> Result<(), StoreError> {
+	/// Bound concurrent large `/cosign` body allocations and blocking verification threads.
+	pub async fn acquire_cosign_slot(&self) -> Result<OwnedSemaphorePermit, StoreError> {
+		self.cosign_slots.clone().acquire_owned().await.map_err(|_| StoreError::Full)
+	}
+
+	/// Record a `POST /api/v1/session` coordinator signature for the full clock-skew window.
+	/// Returns `false` if this exact signature was already accepted (replay) or the cache is full.
+	pub fn record_session_create_signature(&self, sig: &schnorr::Signature) -> bool {
+		let now = Instant::now();
+		let window = self.coordinators.max_clock_delta.saturating_mul(2);
+		self.session_create_replays.lock().record(sig.to_byte_array(), now, window)
+	}
+
+	/// Whether a session with `pk` exists and can still accept or replay a cosign.
+	/// Intentionally does NOT inspect `session.owner` before the coordinator signature
+	/// over the body has been verified, so unauthenticated callers cannot probe ownership.
+	pub fn check_cosign_session_exists(&self, pk: &PublicKey) -> Result<(), StoreError> {
 		let mut map = self.sessions.lock();
-		let s = owned(map.get_mut(pk), caller)?;
+		let Some(s) = map.get_mut(pk) else {
+			return Err(StoreError::NotFound);
+		};
 		self.abort_if_expired(s);
 		match s.state_name() {
 			StateName::Created | StateName::Signed => Ok(()),
@@ -458,5 +497,24 @@ impl Store {
 
 	pub fn session_count(&self) -> usize {
 		self.sessions.lock().len()
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	#[test]
+	fn replay_cache_rejects_duplicates_until_expiry() {
+		let mut cache = ReplayCache::new();
+		let t0 = Instant::now();
+		let ttl = Duration::from_secs(120);
+		let sig_a = [1u8; 64];
+		let sig_b = [2u8; 64];
+
+		assert!(cache.record(sig_a, t0, ttl));
+		assert!(!cache.record(sig_a, t0 + Duration::from_secs(60), ttl));
+		assert!(cache.record(sig_b, t0 + Duration::from_secs(60), ttl));
+		assert!(cache.record(sig_a, t0 + ttl, ttl));
 	}
 }
