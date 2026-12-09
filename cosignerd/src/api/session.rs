@@ -176,8 +176,10 @@ pub(super) async fn cosign(
 	let cosigned = tokio::task::spawn_blocking(move || -> Result<Cosigned, Error> {
 		let caller =
 			worker.coordinators().authenticate(&header, &worker.domain, "POST", &path, &body)?;
-		let req: CosignRequest = serde_json::from_slice(&body)
-			.map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?;
+		let req: CosignRequest = serde_json::from_slice(&body).map_err(|e| {
+			tracing::warn!(session = %pk, "cosign request refused: {}", e);
+			Error(StatusCode::BAD_REQUEST, e.to_string())
+		})?;
 		drop(body);
 		Ok(worker.cosign_blocking(&pk, &caller, &req)?)
 	})

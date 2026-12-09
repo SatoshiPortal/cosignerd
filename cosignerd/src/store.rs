@@ -114,22 +114,28 @@ impl PendingCosign<'_> {
 	pub fn sign(self) -> Result<Cosigned, StoreError> {
 		let PendingCosign { signing, guard } = self;
 		let (store, pk) = (guard.store, guard.session);
+		let signing_started = Instant::now();
 		let signed = signing.sign(&store.identity);
+		let signing_time = signing_started.elapsed();
 		let cosigned = Cosigned {
 			partial_sigs: signed.partial_sigs.clone(),
 			attestations: signed.attestations.clone(),
 			fresh: true,
 		};
 		let kept = match store.sessions.lock().get_mut(&pk) {
-			Some(s) => s.finish_signing(signed),
+			Some(s) => s.finish_signing(signed).map(|()| (s.owner, s.created_at)),
 			None => Err(SessionError::Poisoned),
 		};
 		drop(guard);
 		// Not to happen: nothing ends or forgets a session that is signing. An answer the
 		// session does not have could not be repeated nor its attestations stored, so it is not
 		// given out.
-		kept.inspect_err(|_| tracing::error!(session = %pk, "signed, and the session is gone"))?;
-		tracing::info!(session = %pk, sighashes = cosigned.partial_sigs.len(),
+		let (owner, created_at) = kept
+			.inspect_err(|_| tracing::error!(session = %pk, "signed, and the session is gone"))?;
+		// The one line at info for a round this cosigner signed.
+		tracing::info!(session = %pk, coordinator = %owner, sigs = cosigned.partial_sigs.len(),
+			output_keys = cosigned.attestations.len(),
+			since_open_ms = created_at.elapsed().as_millis(), signing_ms = signing_time.as_millis(),
 			"cosigned, ephemeral key deleted",
 		);
 		Ok(cosigned)
@@ -228,7 +234,9 @@ impl Store {
 			return Err(StoreError::Full);
 		}
 		map.insert(created.session_pubkey, s);
-		tracing::info!(session = %created.session_pubkey, nonces = nb_nonces, "session created");
+		tracing::debug!(session = %created.session_pubkey, coordinator = %owner, nonces = nb_nonces,
+			"session created",
+		);
 		Ok(created)
 	}
 
@@ -303,7 +311,13 @@ impl Store {
 			s.unsigned_nonces()?
 		};
 		let work = match unsigned_nonces {
-			Some(nb_nonces) => Work::Sign(PreparedCosign::new(pk, nb_nonces, req)?),
+			Some(nb_nonces) => match PreparedCosign::new(pk, nb_nonces, req) {
+				Ok(prepared) => Work::Sign(prepared),
+				Err(e) => {
+					tracing::warn!(session = %pk, "cosign request refused: {}", e);
+					return Err(e.into());
+				},
+			},
 			None => Work::Replay(RequestDigest::of(req)),
 		};
 
@@ -327,6 +341,7 @@ impl Store {
 				Ok(Started::Signing(PendingCosign { signing, guard }))
 			},
 			Start::Replay(partial_sigs) => {
+				tracing::debug!(session = %pk, "cosign request repeated, answered again");
 				let attestations = s.attestations().expect("signed").to_vec();
 				Ok(Started::Answered(Cosigned { partial_sigs, attestations, fresh: false }))
 			},
@@ -353,12 +368,12 @@ impl Store {
 		let held_key = s.state_name() == StateName::Created;
 		map.remove(pk);
 		if held_key {
-			tracing::info!(session = %pk,
-				"session ended by its coordinator, ephemeral key deleted",
+			tracing::warn!(session = %pk,
+				"session ended by its coordinator before cosign, ephemeral key deleted",
 			);
 		} else {
-			// Aborted when its ttl ran out, or poisoned.
-			tracing::info!(session = %pk, "session ended by its coordinator, it held no key");
+			// Aborted when its ttl ran out, which was warned about then, or poisoned.
+			tracing::debug!(session = %pk, "session ended by its coordinator, it held no key");
 		}
 		held_key
 	}
@@ -369,7 +384,7 @@ impl Store {
 	fn abort_if_expired(&self, s: &mut Session) {
 		let expired = Instant::now().duration_since(s.created_at) >= self.limits.session_ttl;
 		if expired && s.abort() {
-			tracing::info!(session = %s.pubkey(),
+			tracing::warn!(session = %s.pubkey(),
 				"session expired before cosign, ephemeral key deleted",
 			);
 		}
@@ -421,7 +436,7 @@ impl Store {
 				let expired = now.duration_since(s.created_at) >= self.limits.session_ttl;
 				if expired && s.abort() {
 					aborted += 1;
-					tracing::info!(session = %s.pubkey(),
+					tracing::warn!(session = %s.pubkey(),
 						"session expired before cosign, ephemeral key deleted",
 					);
 				}
