@@ -22,6 +22,11 @@ Both daemons speak plain HTTP on 127.0.0.1, cosignerd on port 3540 and registryd
 on port 3541. Put a TLS proxy in front of them, see "Running a cosigner" in the
 top-level README.
 
+## Published images
+
+A `v*` tag publishes both images to Docker Hub as `secondark/cosignerd` and
+`secondark/registryd`, tagged with the version and `latest`.
+
 ## Build the images
 
 The build needs the whole repository, so its context is the repository root:
