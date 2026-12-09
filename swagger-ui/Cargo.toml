@@ -1,0 +1,12 @@
+[package]
+name = "snot-swagger-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Team Second <hello@second.tech>"]
+repository = "https://gitlab.com/ark-bitcoin/cosignerd"
+description = "Swagger UI for the SNOT daemons"
+
+[dependencies]
+axum = { version = "0.8", features = ["tokio", "http1", "json"], default-features = false }
+utoipa = { workspace = true }

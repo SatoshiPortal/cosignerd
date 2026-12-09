@@ -1,0 +1,364 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SNOT registry",
+    "description": "Directory of SNOT cosigners keyed by domain.\n\nA registration is accepted when two independent checks pass: the domain serves the pubkey at `https://<domain>/.well-known/snot`, and the cosigner at `https://<domain>/api/v1` answers a fresh challenge with a signature by that pubkey bound to the domain. The first check shows control of the domain, the second control of the key.\n\nThe registry repeats both checks for every cosigner on a schedule, checks that `https://<domain>/api/v1/info` still names the key, and records the result in `healthy` and `checked_at`. A cosigner the registry has seen failing for its `max_unhealthy_duration` (default 7 days) is removed. Time in which the registry was stopped, or in which no cosigner passed a check, does not count: the registry cannot tell an outage of its own from one of theirs. Clients read the list; they never need to contact a cosigner to learn its status.",
+    "contact": {
+      "name": "Team Second",
+      "email": "hello@second.tech"
+    },
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "version": "1"
+  },
+  "paths": {
+    "/api/v1/attestation/verify": {
+      "post": {
+        "tags": [],
+        "summary": "Check a SNOT attestation against the registry",
+        "description": "Two independent checks, reported separately: the signature verifies against the attestation's `cosigner_pubkey`, and that key is a registered cosigner. `valid` is true only when both pass. The returned cosigner record names the domain. The registry does not know which taproot output key a caller expects; compare it yourself.",
+        "operationId": "verify_attestation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyAttestation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The verdict, also for an invalid attestation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttestationVerdict"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body does not parse, for example a malformed attestation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than 4096 bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cosigner": {
+      "get": {
+        "tags": [],
+        "summary": "List cosigners",
+        "description": "Sorted by domain, then pubkey. Pages are keyset based: pass the previous page's `next_cursor` as `cursor` to continue, until `next_cursor` is null.",
+        "operationId": "list_cosigners",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "description": "Only this domain, normalised like a registration.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pubkey",
+            "in": "query",
+            "description": "Only this pubkey.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PublicKey"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size. Values outside the range are clamped.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque token from the previous page's `next_cursor`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of cosigners.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CosignerPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid domain or cursor, or a parameter that does not parse.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "Register a cosigner, or refresh an existing registration",
+        "description": "The registry fetches the well-known file and runs the challenge itself before storing anything. A repeat registration of the same pubkey keeps `registered_at`, updates `domain` and `updated_at`, and counts as a fresh health check.",
+        "operationId": "register_cosigner",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The stored record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Cosigner"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The domain is not a valid host name, with an optional port, or the body does not parse.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Verification failed: the domain resolves to a private address, a fetch failed, the well-known file names another pubkey or domain, or the challenge answer was wrong or signed by another key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than 4096 bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The registry verifies a bounded number of registrations at once and is at that number. Nothing was checked; try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AttestationVerdict": {
+        "type": "object",
+        "description": "`valid` is the conjunction of the two checks.",
+        "required": [
+          "valid",
+          "signature_valid",
+          "registered"
+        ],
+        "properties": {
+          "cosigner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Cosigner"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "registered": {
+            "type": "boolean",
+            "description": "`cosigner_pubkey` is a registered cosigner."
+          },
+          "signature_valid": {
+            "type": "boolean",
+            "description": "The signature verifies against `cosigner_pubkey` over the attestation's own fields."
+          },
+          "valid": {
+            "type": "boolean",
+            "description": "Both checks passed."
+          }
+        }
+      },
+      "Cosigner": {
+        "type": "object",
+        "required": [
+          "pubkey",
+          "domain",
+          "registered_at",
+          "updated_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "healthy": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Result of the registry's last health check: the domain still publishes the registered\npubkey and the cosigner behind it answers a challenge with it. None until the first check."
+          },
+          "pubkey": {
+            "$ref": "#/components/schemas/PublicKey"
+          },
+          "registered_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last successful registration of this pubkey."
+          }
+        }
+      },
+      "CosignerPage": {
+        "type": "object",
+        "required": [
+          "cosigners"
+        ],
+        "properties": {
+          "cosigners": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Cosigner"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` to get the next page. None when this was the last page."
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "description": "The body of every error answer. The HTTP status says what kind of error it is.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "PublicKey": {
+        "type": "string",
+        "description": "Compressed secp256k1 public key, 33 bytes as hex.",
+        "examples": [
+          "02bbaeff9dc50394a21886a2cf2018fce2e3a215032ba4f0ff9bb7b37c52614605"
+        ],
+        "pattern": "^0[23][0-9a-f]{64}$"
+      },
+      "RegisterRequest": {
+        "type": "object",
+        "required": [
+          "pubkey",
+          "domain"
+        ],
+        "properties": {
+          "domain": {
+            "type": "string",
+            "description": "Host name, optionally with a port. Trimmed, lower-cased and without port 443 before use.",
+            "example": "cosigner.example.org"
+          },
+          "pubkey": {
+            "$ref": "#/components/schemas/PublicKey"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SnotOutputKeyAttestation": {
+        "type": "string",
+        "description": "A cosigner's BIP340 signature, by its identity key, over the tagged hash\n`snot/attestation/output-key/v1` of a 32 byte x-only taproot output key. It says that one of\nthe keys aggregated into that output key was the ephemeral key of one of the cosigner's\nsessions, that the key signed only what the session asked for, and that it is deleted.\nNothing beyond what was presigned can spend through the key path of that output key.\n\nHex of `version(1) || cosigner_pubkey(33) || taproot_output_key(32) || signature(64)`,\nversion 1. Tagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`.",
+        "examples": [
+          "0102989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fa648d73493dd655c1f13397075aed9299e8a975ddbb94d86c0c2d4c7928627c117a6a8546127ffcad16d55a97c904671a1bc9b8ed5e1a23b1cf12f3b04437437"
+        ],
+        "pattern": "^01[0-9a-f]{258}$"
+      },
+      "VerifyAttestation": {
+        "type": "object",
+        "required": [
+          "attestation"
+        ],
+        "properties": {
+          "attestation": {
+            "$ref": "#/components/schemas/SnotOutputKeyAttestation"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

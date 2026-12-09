@@ -1,0 +1,23 @@
+[package]
+name = "snot-registry-client"
+version = "0.1.0"
+authors = ["hello@second.tech"]
+description = "Directory of SNOT cosigners keyed by domain.  A registration is accepted when two independent checks pass: the domain serves the pubkey at `https://<domain>/.well-known/snot`, and the cosigner at `https://<domain>/api/v1` answers a fresh challenge with a signature by that pubkey bound to the domain. The first check shows control of the domain, the second control of the key.  The registry repeats both checks for every cosigner on a schedule, checks that `https://<domain>/api/v1/info` still names the key, and records the result in `healthy` and `checked_at`. A cosigner the registry has seen failing for its `max_unhealthy_duration` (default 7 days) is removed. Time in which the registry was stopped, or in which no cosigner passed a check, does not count: the registry cannot tell an outage of its own from one of theirs. Clients read the list; they never need to contact a cosigner to learn its status."
+license = "MIT"
+edition = "2021"
+
+[dependencies]
+serde = { version = "^1.0", features = ["derive"] }
+serde_json = "^1.0"
+serde_repr = "^0.1"
+url = "^2.5"
+reqwest = { version = "^0.13", default-features = false, features = ["json", "multipart", "query", "form"] }
+reqwest-middleware = { version = "^0.5", features = ["json", "multipart", "query", "form"] }
+snot-protocol = { version = "0.1.0", path = "../protocol" }
+snot-registry = { version = "0.1.0", path = "../registry", default-features = false }
+
+[features]
+default = ["rustls"]
+native-tls = ["reqwest/native-tls"]
+rustls = ["reqwest/rustls"]
+rustls-no-provider = ["reqwest/rustls-no-provider"]

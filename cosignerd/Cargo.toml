@@ -1,0 +1,52 @@
+[package]
+name = "snot-cosignerd"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Team Second <hello@second.tech>"]
+repository = "https://gitlab.com/ark-bitcoin/cosignerd"
+description = "SNOT cosigner daemon"
+
+build = "build.rs"
+
+[lib]
+name = "snot_cosignerd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cosignerd"
+path = "src/main.rs"
+
+[dependencies]
+snot-protocol = { path = "../protocol", features = ["utoipa"] }
+bitcoin = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }
+
+axum = { version = "0.8", features = ["macros", "tokio", "http1", "json"], default-features = false }
+snot-swagger-ui = { path = "../swagger-ui" }
+utoipa = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "time", "fs"] }
+diesel = { version = "2.2", features = ["postgres_backend", "chrono", "serde_json"] }
+diesel-async = { version = "0.5", features = ["postgres", "bb8"] }
+refinery = { version = "0.8", features = ["tokio-postgres"] }
+tokio-postgres = { version = "0.7" }
+# diesel-async uses futures_util::try_join! but does not enable the feature itself.
+futures-util = { version = "0.3", features = ["std", "async-await-macro"] }
+parking_lot = { version = "0.12" }
+clap = { workspace = true }
+anyhow = { workspace = true }
+humantime = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+figment = { version = "0.10", features = ["toml", "env"] }
+
+[dev-dependencies]
+snot-cosignerd-client = { path = "../cosignerd-client" }
+snot-testing = { path = "../testing" }
+reqwest-middleware = "0.5"
+figment = { version = "0.10", features = ["toml", "env", "test"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

@@ -1,0 +1,808 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SNOT cosigner",
+    "description": "Sign No Outpoint Twice. A cosigner hands out an ephemeral MuSig2 key per session, produces partial signatures for taproot key-spend sighashes exactly once, deletes the key and attests that the taproot output keys it signed under are SNOT.\n\nTwo calls sign: `POST /api/v1/session` opens a session and returns the ephemeral key with its nonces, `POST /api/v1/session/{session_pubkey}/cosign` sends what to sign and the signer sets and returns the partial signatures and the attestations. A session that has not signed within its lifetime is aborted and forgotten; a signed one is kept so its attestations can be fetched. A coordinator that gives up on a session ends it with `DELETE /api/v1/session/{session_pubkey}`, which forgets it and deletes its key at once.\n\nBoth calls, ending a session and `/api/v1/limits` carry a `snot-coordinator` header, `<coordinator_pubkey>:<timestamp>:<signature>`: the compressed coordinator key as hex, the time as decimal unix seconds, and a BIP340 signature as hex by the coordinator key over the tagged hash `snot/coordinator/v1` of the cosigner's `domain` as `/api/v1/info` reports it, the time as 8 bytes little endian, the method, the path without query and the SHA256 of the body, which may be empty. The time must be within the cosigner's `max_coordinator_clock_delta` (default 60 seconds) of its clock. A request without the header is answered 401.\n\nA session belongs to the coordinator key that opened it. A cosign from any other key is answered 404, like a session that does not exist, and ending it from any other key succeeds without ending it, as for a session that does not exist. A session key is not secret, every signer of the aggregate sees it, so knowing one is not enough to use the session.\n\nA cosigner may serve only some coordinators, a list it never publishes. Whether a key is served is only told to a caller that signed with it: a signature that does not verify gives 401 whatever key it names, a valid one by a key that is not served gives 403. A cosigner without a list serves any key. The key is then no account, only what ties the call that opens a session to the call that signs with it, and a coordinator may use a new one for every session.\n\nTagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`. A string in one, such as the domain, the method or the path, is its UTF-8 bytes prefixed with their count as 8 bytes little endian.",
+    "contact": {
+      "name": "Team Second",
+      "email": "hello@second.tech"
+    },
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "version": "1"
+  },
+  "paths": {
+    "/.well-known/snot": {
+      "get": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Proof that this domain belongs to a SNOT cosigner",
+        "description": "The registry fetches this file over https, so serving it shows control of the domain. `cosigner_pubkey` is the public half of the cosigner's identity key, which signs attestations and answers challenges. All cosigning happens with the sessions' ephemeral keys, never with the identity key.",
+        "operationId": "well_known",
+        "responses": {
+          "200": {
+            "description": "Same body as `/api/v1/info`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/challenge": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Prove control of the identity key",
+        "description": "Verifies that the cosigner holds the private key. The answer is a BIP340 signature by the identity key over the tagged hash `snot/challenge/v1` of the domain, as a string, and the 32 byte challenge (the top defines tagged hashes and strings). Verify it against `cosigner_pubkey` in `/.well-known/snot`, the domain you connected to and the challenge you sent. The domain is part of the message, so an answer from one domain cannot be replayed for another. The registry uses this when a cosigner registers.",
+        "operationId": "challenge",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChallengeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChallengeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body does not parse.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is above 4096 bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/info": {
+      "get": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Domain and identity key of this cosigner",
+        "operationId": "info",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/limits": {
+      "get": {
+        "tags": [
+          "session"
+        ],
+        "summary": "What one session may ask of this cosigner",
+        "description": "Signed like the calls that open and use a session, so a coordinator learns whether it is served and whether its requests fit before it opens one.",
+        "operationId": "limits",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLimits"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/CoordinatorAuth"
+          },
+          "403": {
+            "$ref": "#/components/responses/CoordinatorNotAllowed"
+          }
+        },
+        "security": [
+          {
+            "coordinator": []
+          }
+        ]
+      }
+    },
+    "/api/v1/session": {
+      "post": {
+        "tags": [
+          "session"
+        ],
+        "summary": "Start a new cosigning session",
+        "description": "The cosigner returns `session_pubkey`, a fresh ephemeral key, and `nb_nonces` MuSig2 public nonces.\n\nThe caller supplies `nb_nonces` and must make sure it has enough nonces for its session: `sigs[i]` of the cosign request signs with nonce `i`, and a request with more sigs than nonces is refused. Fewer is fine, the rest go unused. An empty body or `null` means one nonce. The most nonces a session may ask for is the operator's `max_nonces` (default 21845).\n\nThe session belongs to the coordinator key that signed this request. Only that key can cosign with it.",
+        "operationId": "create_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSession"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "description": "The ephemeral public key that names the session, and its nonces.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`nb_nonces` is 0 or above the maximum, or the body does not parse.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/CoordinatorAuth"
+          },
+          "403": {
+            "$ref": "#/components/responses/CoordinatorNotAllowed"
+          },
+          "413": {
+            "description": "The body is above 4096 bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The cosigner holds its maximum number of sessions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "coordinator": []
+          }
+        ]
+      }
+    },
+    "/api/v1/session/{session_pubkey}": {
+      "get": {
+        "tags": [
+          "session"
+        ],
+        "summary": "Session state and, once signed, the attestations",
+        "operationId": "status",
+        "parameters": [
+          {
+            "name": "session_pubkey",
+            "in": "path",
+            "description": "The session's ephemeral public key, from `SessionCreated`.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/PublicKey"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid session pubkey.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session, it expired, or its coordinator ended it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "session"
+        ],
+        "summary": "End a session that is no longer needed",
+        "description": "A session that has not signed is forgotten now rather than when `session_ttl` runs out: its ephemeral key and nonces are deleted, it no longer counts toward `max_sessions`, and a cosign request or status for it is answered 404 like one for a session that does not exist. A `signed` session stays signed and still answers its cosign request again, and one that is signing a cosign request when this call arrives finishes that.\n\nOnly the coordinator that opened the session can end it. Ending a session that already ended, that does not exist, or that another coordinator opened succeeds and changes nothing, so the call can be repeated.\n\nThe `snot-coordinator` header signs the request with an empty body.",
+        "operationId": "abort",
+        "parameters": [
+          {
+            "name": "session_pubkey",
+            "in": "path",
+            "description": "The session's ephemeral public key, from `SessionCreated`.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/PublicKey"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session holds no key: it ended now or before, it signed, or it is not there for this coordinator."
+          },
+          "400": {
+            "description": "Invalid session pubkey.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/CoordinatorAuth"
+          },
+          "403": {
+            "$ref": "#/components/responses/CoordinatorNotAllowed"
+          }
+        },
+        "security": [
+          {
+            "coordinator": []
+          }
+        ]
+      }
+    },
+    "/api/v1/session/{session_pubkey}/cosign": {
+      "post": {
+        "tags": [
+          "session"
+        ],
+        "summary": "Produce the partial signatures, delete the key and attest",
+        "description": "Only taproot key-spend is supported. Every `sigs` entry names an input of one of the `transactions`, its prevouts, and the complete MuSig2 signer set for it. The cosigner computes the sighash and refuses a request in which one outpoint is spent by two signatures, or which carries a transaction no entry signs for.\n\nMuSig2 partial signing needs the aggregate key and the aggregate nonce. Both depend on every participant and the cosigner only knows itself, so each entry carries `pubkeys`, the complete list of keys in the aggregate in aggregation order, and `agg_nonce`, the sum of every signer's public nonce as the nonce aggregator of BIP327 computes it. The cosigner does not sort. If the caller sorts keys before aggregating, it sends them sorted.\n\nThe session returned `nonces` at creation. `sigs[i]` signs with `nonces[i]`. For every `i` in `0..sigs.len()` the cosigner requires:\n\n1. `sigs.len() <= nonces.len()`; unused nonces at the tail are never signed with\n2. exactly one `j` with `sigs[i].pubkeys[j] == session_pubkey`\n3. the prevout of the signed input, `sigs[i].prevouts[sigs[i].input_index]`, is the taproot output `OP_1 <key>` of the aggregate of `sigs[i].pubkeys` tweaked as `sigs[i].tweak` says, which is the key the signature is for\n\nand then signs sighash `i` with secret nonce `i` against `sigs[i].agg_nonce`. Any rule broken gives 400. Rule 3 catches a signer set, a key order or a tweak other than the one the output was made with; the prevouts of inputs the request does not sign for are not looked at.\n\nThe cosigner cannot verify the aggregate nonce. An aggregate that leaves out nonce `i` yields a partial signature that will not aggregate into a valid signature, so nothing can be spent with it.\n\nAfter this call the ephemeral secret is gone and the session is `signed`. The response carries the partial signatures, in the order of `sigs`, and one attestation per distinct taproot output key signed under. The same request returns the same answer again for as long as the session lives, so a caller on a flaky network can keep asking. Any other request gives 409; after the session expired, 404.\n\nThe header and the session are checked before the body is read: a missing or malformed header or a time too far off gives 401, a session that does not exist or that the coordinator named in the header did not open gives 404, one that ended gives 409. The signature covers the body, so a bad one gives 401 once it is read. A body above the operator's `max_cosign_body_bytes` (default 64 MiB) gives 413.",
+        "operationId": "cosign",
+        "parameters": [
+          {
+            "name": "session_pubkey",
+            "in": "path",
+            "description": "The session's ephemeral public key, from `SessionCreated`.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/PublicKey"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CosignRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CosignResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed transaction, prevout or sighash spec, an outpoint spent twice, a transaction nothing signs for, a signer set without the session's key, an input that does not spend an output of its signer set, or more sigs than the session has nonces.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/CoordinatorAuth"
+          },
+          "403": {
+            "$ref": "#/components/responses/CoordinatorNotAllowed"
+          },
+          "404": {
+            "description": "No such session, it expired or its coordinator ended it, or another coordinator opened it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session has ended: it was aborted, or `session_ttl` passed before this request could be signed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is above the cosigner's `max_cosign_body_bytes`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "coordinator": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AggregatedNonce": {
+        "type": "string",
+        "description": "MuSig2 aggregate of every signer's public nonce, 66 bytes as hex.",
+        "pattern": "^[0-9a-f]{132}$"
+      },
+      "ChallengeRequest": {
+        "type": "object",
+        "required": [
+          "challenge"
+        ],
+        "properties": {
+          "challenge": {
+            "$ref": "#/components/schemas/Hex32",
+            "description": "Random, chosen by the verifier."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChallengeResponse": {
+        "type": "object",
+        "required": [
+          "signature"
+        ],
+        "properties": {
+          "signature": {
+            "$ref": "#/components/schemas/SchnorrSignature"
+          }
+        }
+      },
+      "CosignRequest": {
+        "type": "object",
+        "required": [
+          "transactions",
+          "sigs"
+        ],
+        "properties": {
+          "sigs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SigSpec"
+            },
+            "description": "At most `nb_nonces` entries.",
+            "minItems": 1
+          },
+          "transactions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Transaction"
+            },
+            "description": "Only what `sigs` signs for: a transaction no entry names is refused."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CosignResponse": {
+        "type": "object",
+        "required": [
+          "partial_sigs",
+          "attestations"
+        ],
+        "properties": {
+          "attestations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SnotOutputKeyAttestation"
+            },
+            "description": "One per distinct taproot output key signed under."
+          },
+          "partial_sigs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartialSignature"
+            },
+            "description": "One per `sigs` entry, same order."
+          }
+        }
+      },
+      "CreateSession": {
+        "type": "object",
+        "properties": {
+          "nb_nonces": {
+            "type": "integer",
+            "description": "How many sighashes this session may sign at most, capped at the cosigner's `max_nonces`.",
+            "default": 1,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "description": "The body of every error answer. The HTTP status says what kind of error it is.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "Hex32": {
+        "type": "string",
+        "description": "32 bytes as hex.",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "Info": {
+        "type": "object",
+        "description": "What a cosigner publishes about itself, at `/api/v1/info` and `/.well-known/snot`.",
+        "required": [
+          "domain",
+          "cosigner_pubkey"
+        ],
+        "properties": {
+          "cosigner_pubkey": {
+            "$ref": "#/components/schemas/PublicKey",
+            "description": "The public half of the cosigner's identity key."
+          },
+          "domain": {
+            "type": "string",
+            "description": "Where this cosigner is reachable; the registry checks `https://<domain>/.well-known/snot`.",
+            "example": "cosigner.example.org"
+          }
+        }
+      },
+      "PartialSignature": {
+        "type": "string",
+        "description": "MuSig2 partial signature, 32 bytes as hex.",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "PublicKey": {
+        "type": "string",
+        "description": "Compressed secp256k1 public key, 33 bytes as hex.",
+        "examples": [
+          "02bbaeff9dc50394a21886a2cf2018fce2e3a215032ba4f0ff9bb7b37c52614605"
+        ],
+        "pattern": "^0[23][0-9a-f]{64}$"
+      },
+      "PublicNonce": {
+        "type": "string",
+        "description": "MuSig2 public nonce, 66 bytes as hex.",
+        "pattern": "^[0-9a-f]{132}$"
+      },
+      "SchnorrSignature": {
+        "type": "string",
+        "description": "BIP340 signature, 64 bytes as hex.",
+        "pattern": "^[0-9a-f]{128}$"
+      },
+      "SessionCreated": {
+        "type": "object",
+        "required": [
+          "session_pubkey",
+          "nonces"
+        ],
+        "properties": {
+          "nonces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicNonce"
+            },
+            "description": "`nb_nonces` MuSig2 public nonces. Nonce `i` signs `sigs[i]` of the cosign request."
+          },
+          "session_pubkey": {
+            "$ref": "#/components/schemas/PublicKey",
+            "description": "The session's ephemeral key, deleted once the session signed or ended."
+          }
+        }
+      },
+      "SessionLimits": {
+        "type": "object",
+        "description": "What a coordinator may ask of one session.",
+        "required": [
+          "session_ttl_secs",
+          "max_nonces",
+          "max_cosign_body_bytes"
+        ],
+        "properties": {
+          "max_cosign_body_bytes": {
+            "type": "integer",
+            "description": "Largest cosign request body accepted.",
+            "minimum": 0
+          },
+          "max_nonces": {
+            "type": "integer",
+            "description": "Most nonces a session may ask for, one per sighash it will sign.",
+            "minimum": 1
+          },
+          "session_ttl_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A session is dropped this long after it was opened, signed or not.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionStatus": {
+        "type": "object",
+        "required": [
+          "session_pubkey",
+          "state"
+        ],
+        "properties": {
+          "attestations": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/SnotOutputKeyAttestation"
+            },
+            "description": "One per distinct taproot output key signed under, once the session is `signed`."
+          },
+          "session_pubkey": {
+            "$ref": "#/components/schemas/PublicKey"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StateName"
+          }
+        }
+      },
+      "SigSpec": {
+        "type": "object",
+        "description": "One signature: which input of which transaction, and the MuSig2 signer set for it.\nThe order of `pubkeys` is the key aggregation order and defines the aggregate key;\nnothing is sorted here. `agg_nonce` aggregates the public nonce of every signer, the\ncosigner's own included, as the untrusted nonce aggregator of BIP327 computes it: a\nwrong one only yields a signature that does not verify.\n\nA field this version does not know is refused, not skipped: `sighash_type` and `tweak` have\ndefaults, so a misspelt one would otherwise be signed as if it had not been sent.",
+        "required": [
+          "tx_index",
+          "input_index",
+          "prevouts",
+          "pubkeys",
+          "agg_nonce"
+        ],
+        "properties": {
+          "agg_nonce": {
+            "$ref": "#/components/schemas/AggregatedNonce",
+            "description": "For `sigs[i]` it includes nonce `i` of the session."
+          },
+          "input_index": {
+            "type": "integer",
+            "description": "Index of the signed input in that transaction.",
+            "minimum": 0
+          },
+          "prevouts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TxOut"
+            },
+            "description": "One per input of the transaction, in input order."
+          },
+          "pubkeys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicKey"
+            },
+            "description": "Every key in the aggregate, in aggregation order, including the session's ephemeral key."
+          },
+          "sighash_type": {
+            "$ref": "#/components/schemas/SighashType",
+            "description": "`default` when omitted."
+          },
+          "tweak": {
+            "$ref": "#/components/schemas/Tweak",
+            "description": "`none` when omitted."
+          },
+          "tx_index": {
+            "type": "integer",
+            "description": "Index into `transactions`.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SighashType": {
+        "type": "string",
+        "description": "BIP341 sighash type: `default` (0x00) or `all` (0x01).",
+        "enum": [
+          "default",
+          "all"
+        ]
+      },
+      "SnotOutputKeyAttestation": {
+        "type": "string",
+        "description": "A cosigner's BIP340 signature, by its identity key, over the tagged hash\n`snot/attestation/output-key/v1` of a 32 byte x-only taproot output key. It says that one of\nthe keys aggregated into that output key was the ephemeral key of one of the cosigner's\nsessions, that the key signed only what the session asked for, and that it is deleted.\nNothing beyond what was presigned can spend through the key path of that output key.\n\nHex of `version(1) || cosigner_pubkey(33) || taproot_output_key(32) || signature(64)`,\nversion 1. Tagged hashes are BIP340's, `SHA256(SHA256(tag) || SHA256(tag) || data)`.",
+        "examples": [
+          "0102989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fa648d73493dd655c1f13397075aed9299e8a975ddbb94d86c0c2d4c7928627c117a6a8546127ffcad16d55a97c904671a1bc9b8ed5e1a23b1cf12f3b04437437"
+        ],
+        "pattern": "^01[0-9a-f]{258}$"
+      },
+      "StateName": {
+        "type": "string",
+        "description": "`created` until the session signs, then `signed`. `aborted` ran out its lifetime without\nsigning. `poisoned` lost its state to an internal error and never signs. Only a `created`\nsession still holds its ephemeral key.",
+        "enum": [
+          "created",
+          "signed",
+          "aborted",
+          "poisoned"
+        ]
+      },
+      "Transaction": {
+        "type": "string",
+        "description": "Consensus-encoded transaction as hex.",
+        "pattern": "^([0-9a-f]{2})+$"
+      },
+      "Tweak": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "none"
+            ]
+          },
+          {
+            "type": "object",
+            "required": [
+              "bip341"
+            ],
+            "properties": {
+              "bip341": {
+                "type": "object",
+                "properties": {
+                  "merkle_root": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/Hex32"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "How the aggregate key was tweaked: `none`, or BIP341 with an optional merkle root. The\ntweaked key is the `taproot_output_key` of the attestation."
+      },
+      "TxOut": {
+        "type": "object",
+        "description": "A transaction output, as rust-bitcoin serializes it.",
+        "required": [
+          "value",
+          "script_pubkey"
+        ],
+        "properties": {
+          "script_pubkey": {
+            "type": "string",
+            "description": "Script as hex.",
+            "pattern": "^([0-9a-f]{2})*$"
+          },
+          "value": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Satoshis.",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "responses": {
+      "CoordinatorAuth": {
+        "description": "The `snot-coordinator` header is missing, malformed, too far from the cosigner's clock, or does not match the request.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "CoordinatorNotAllowed": {
+        "description": "The `snot-coordinator` header is signed by a key this cosigner does not serve.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "coordinator": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "snot-coordinator",
+        "description": "`<coordinator_pubkey>:<timestamp>:<signature>`, a signature over the request by the coordinator's key; see the description at the top."
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "identity"
+    },
+    {
+      "name": "session"
+    }
+  ]
+}

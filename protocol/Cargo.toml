@@ -1,0 +1,22 @@
+[package]
+name = "snot-protocol"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Team Second <hello@second.tech>"]
+repository = "https://gitlab.com/ark-bitcoin/cosignerd"
+description = "Wire types and signing rules of SNOT, Sign No Outpoint Twice"
+
+[lib]
+name = "snot_protocol"
+path = "src/lib.rs"
+
+[dependencies]
+bitcoin = { workspace = true }
+secp256k1-musig = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+utoipa = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

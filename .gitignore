@@ -1,0 +1,15 @@
+target
+*.sqlite
+*.sled
+identity.key
+.cargo-sandbox
+.tmp-sandbox
+.cluster
+node_modules
+__pycache__
+contrib/*.png
+.signet
+result
+.direnv
+*.sqlite-shm
+*.sqlite-wal
