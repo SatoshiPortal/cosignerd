@@ -15,7 +15,7 @@ or, in the daemon's folder:
 docker compose up -d
 ```
 
-The first start of a cosigner creates its identity key in the `data` volume. A
+The first start of a cosigner makes its identity key in the `data` volume. A
 new volume is a new cosigner.
 
 Both daemons speak plain HTTP on 127.0.0.1, cosignerd on port 3540 and registryd
@@ -37,10 +37,9 @@ docker build -f contrib/docker/cosignerd/Dockerfile -t snot-cosignerd .
 docker build -f contrib/docker/registryd/Dockerfile -t snot-registryd .
 ```
 
-Without compose, create a cosigner once before starting it:
+Without compose:
 
 ```sh
-docker run --rm -v cosignerd:/var/lib/cosignerd -e COSIGNERD_DOMAIN=… \
-	-e COSIGNERD_DATABASE_URL=… -e COSIGNERD_COORDINATORS='["02…"]' snot-cosignerd create
-docker run -d -v cosignerd:/var/lib/cosignerd -p 127.0.0.1:3540:3540 -e … snot-cosignerd
+docker run -d -v cosignerd:/var/lib/cosignerd -p 127.0.0.1:3540:3540 \
+	-e COSIGNERD_DOMAIN=… -e COSIGNERD_COORDINATORS='["02…"]' snot-cosignerd
 ```

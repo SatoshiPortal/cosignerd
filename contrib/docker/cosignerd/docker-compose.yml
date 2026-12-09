@@ -19,15 +19,6 @@ services:
       dockerfile: contrib/docker/cosignerd/Dockerfile
     image: snot-cosignerd
     restart: unless-stopped
-    # The first start creates the cosigner: a new data volume is a new cosigner.
-    entrypoint:
-      - sh
-      - -ec
-      - |
-        if [ ! -f /var/lib/cosignerd/identity.key ]; then
-          cosignerd -C /etc/cosignerd/cosignerd.toml create
-        fi
-        exec cosignerd -C /etc/cosignerd/cosignerd.toml start
     environment:
       COSIGNERD_DATABASE_URL: postgres://snot:secret@postgres/snot_cosigner
       COSIGNERD_DOMAIN: cosigner.example.com

@@ -6,38 +6,24 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use bitcoin::hex::{DisplayHex, FromHex};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 use snot_cosignerd::config::{self, Config};
 use snot_cosignerd::store::Store;
-use snot_protocol::protocol::Info;
 use snot_protocol::secp::Keypair;
-
-const IDENTITY_KEY_FILE: &str = "identity.key";
 
 #[derive(Parser)]
 #[command(name = "cosignerd", author = "Team Second <hello@second.tech>", version, about)]
 struct Cli {
 	/// Path to the configuration file
-	#[arg(global = true, short = 'C', long)]
+	#[arg(short = 'C', long)]
 	config: Option<PathBuf>,
-
-	#[command(subcommand)]
-	command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-	/// Create the identity key, the well-known file and the database
-	Create,
-	/// Start the cosigner
-	Start,
 }
 
 fn load_identity(path: &Path) -> anyhow::Result<Keypair> {
-	// Whoever reads this file can attest any output key in this cosigner's name. create writes
-	// it 0600; if it is wider now, someone changed it or copied it carelessly.
+	// Whoever reads this file can attest any output key in this cosigner's name. A first run
+	// makes it 0600; if it is wider now, someone changed it or copied it carelessly.
 	let mode = std::fs::metadata(path).context("reading identity key")?.permissions().mode();
 	if mode & 0o077 != 0 {
 		bail!(
@@ -51,32 +37,35 @@ fn load_identity(path: &Path) -> anyhow::Result<Keypair> {
 	Keypair::from_secret_bytes(bytes).context("invalid identity key")
 }
 
-async fn create(cfg: Config) -> anyhow::Result<()> {
-	let key_path = cfg.data_dir.join(IDENTITY_KEY_FILE);
-	if key_path.exists() {
-		bail!("found {}, the cosigner was already created", key_path.display());
+/// Reads the identity key, or with `may_make` makes one where there is none.
+///
+/// A new key is a new cosigner that the registry and every client trusting the old one do not
+/// know, so it is logged loudly.
+fn load_or_make_identity(path: &Path, may_make: bool) -> anyhow::Result<Keypair> {
+	if path.exists() {
+		return load_identity(path);
 	}
-	std::fs::create_dir_all(&cfg.data_dir)
-		.with_context(|| format!("creating {}", cfg.data_dir.display()))?;
-	std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700))?;
+	if !may_make {
+		bail!("identity key {} not found", path.display());
+	}
+	if let Some(dir) = path.parent() {
+		make_private_dir(dir)?;
+	}
+	let identity = write_identity(path, rand::random())?;
+	tracing::warn!(
+		"made a new identity key {}, pubkey {}: this is a new cosigner, register it",
+		path.display(), identity.public_key(),
+	);
+	Ok(identity)
+}
 
-	let secret = rand::random();
-	let identity = Keypair::from_secret_bytes(secret).context("invalid secret key")?;
-	let store = Store::connect(
-		&cfg.database(), identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
-	).await.context("connecting to the database")?;
-	write_identity(&key_path, secret)?;
-
-	let well_known_dir = cfg.data_dir.join(".well-known");
-	std::fs::create_dir_all(&well_known_dir)?;
-	let well_known = well_known_dir.join("snot");
-	let info = Info { domain: cfg.domain.clone(), cosigner_pubkey: store.identity_pubkey() };
-	let body = serde_json::to_string_pretty(&info)?;
-	std::fs::write(&well_known, format!("{}\n", body))
-		.with_context(|| format!("writing {}", well_known.display()))?;
-
-	tracing::info!("identity pubkey {}", store.identity_pubkey());
-	tracing::info!("serve {} at https://{}/.well-known/snot", well_known.display(), cfg.domain);
+/// Makes `dir`, readable only by us, unless it exists.
+fn make_private_dir(dir: &Path) -> anyhow::Result<()> {
+	if dir.as_os_str().is_empty() || dir.exists() {
+		return Ok(());
+	}
+	std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+	std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
 	Ok(())
 }
 
@@ -95,13 +84,10 @@ fn write_identity(path: &Path, bytes: [u8; 32]) -> anyhow::Result<Keypair> {
 }
 
 async fn start(cfg: Config) -> anyhow::Result<()> {
-	let key_path = cfg.data_dir.join(IDENTITY_KEY_FILE);
-	// Only create makes a key. A new key is a new cosigner: the registry and every client
-	// trusting the old one would not know it, so a missing file is an error here.
-	if !key_path.exists() {
-		bail!("identity key {} not found; run `cosignerd create` first", key_path.display());
-	}
-	let identity = load_identity(&key_path)?;
+	let (key_path, may_make) = cfg.identity_key_path();
+	let identity = load_or_make_identity(&key_path, may_make)?;
+	// The database is in data_dir even when the identity key is not.
+	make_private_dir(&cfg.data_dir)?;
 	let store = Store::connect(
 		&cfg.database(), identity, cfg.domain.clone(), cfg.limits(), cfg.coordinators(),
 	).await?;
@@ -153,10 +139,7 @@ async fn main() -> anyhow::Result<()> {
 	let cli = Cli::parse();
 	let path = cli.config.context("no config file path provided")?;
 	let cfg = config::load(&path).context("error loading config file")?;
-	match cli.command {
-		Command::Create => create(cfg).await,
-		Command::Start => start(cfg).await,
-	}
+	start(cfg).await
 }
 
 async fn shutdown_signal() {
