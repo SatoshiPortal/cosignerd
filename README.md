@@ -156,6 +156,14 @@ A cosigner serves only the coordinator keys listed in `coordinators`, and the
 list is never published. `allow_any_coordinator = true` serves any key instead;
 one of the two is required, so a cosigner is open to anyone only on purpose.
 
+For a Bark refresh, the coordinator can send a `refresh_v1` field with the
+genesis block hash and a fresh round attempt ID when it opens a session.
+The response includes the nonce digest and a signature from each of the
+daemon identity and the one-time session key. The captain checks both against
+its pinned identity before it can select the daemon. A successful session
+opening reserves nonces until the session expires. It does not guarantee the
+daemon will be available when the captain requests signatures.
+
 ## Example usage
 
 ### A time-locked vault

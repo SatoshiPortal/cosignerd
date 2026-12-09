@@ -55,6 +55,8 @@ Class | Method | HTTP request | Description
  - [CreateSession](docs/CreateSession.md)
  - [ErrorResponse](docs/ErrorResponse.md)
  - [Info](docs/Info.md)
+ - [RefreshAttempt](docs/RefreshAttempt.md)
+ - [RefreshCommitment](docs/RefreshCommitment.md)
  - [SessionCreated](docs/SessionCreated.md)
  - [SessionLimits](docs/SessionLimits.md)
  - [SessionStatus](docs/SessionStatus.md)

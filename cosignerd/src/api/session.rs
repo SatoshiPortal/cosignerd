@@ -76,16 +76,18 @@ pub(super) async fn create_session(
 	let header = coordinators.read_header(&headers, SystemTime::now())?;
 	let owner =
 		coordinators.authenticate(&header, &store.domain, "POST", "/api/v1/session", &body)?;
-	let nb_nonces = if body.iter().all(u8::is_ascii_whitespace) {
-		1
+	let request = if body.iter().all(u8::is_ascii_whitespace) {
+		CreateSession { nb_nonces: 1, refresh_v1: None }
 	} else {
 		serde_json::from_slice::<Option<CreateSession>>(&body)
 			.map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?
-			.map_or(1, |c| c.nb_nonces)
+			.unwrap_or(CreateSession { nb_nonces: 1, refresh_v1: None })
 	};
 	// A nonce takes 40 microseconds to make, so the most a session may ask for by default take
 	// most of a second, and this thread serves every other request meanwhile.
-	let created = tokio::task::spawn_blocking(move || store.create_session(nb_nonces, owner))
+	let created = tokio::task::spawn_blocking(move || {
+		store.create_session_for_attempt(request.nb_nonces, owner, request.refresh_v1)
+	})
 		.await
 		.map_err(|e| {
 			tracing::error!("opening a session did not finish: {}", e);
