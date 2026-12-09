@@ -26,3 +26,52 @@ compare-static-files:
     - nix develop --command just generate-static-files
     - git diff --exit-code -- cosignerd/openapi.json registry/openapi.json cosignerd-client registry-client
     - test -z "$(git status --porcelain -- cosignerd-client registry-client)"
+
+# A v* tag publishes both images to Docker Hub as <version> and latest.
+# CONTAINER_AUTH_FILE is a File-type variable holding a containers-auth.json for docker.io.
+publish-images:
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/ && $CI_PROJECT_PATH == "ark-bitcoin/cosignerd"
+  variables:
+    REGISTRY_AUTH_FILE: "$CONTAINER_AUTH_FILE"
+  script:
+    - |
+      set -eu
+      version="${CI_COMMIT_TAG#v}"
+      for crate in cosignerd registry; do
+        crate_version=$(sed -nE 's/^version = "([^"]+)"/\1/p' "${crate}/Cargo.toml" | head -n1)
+        [ "${crate_version}" = "${version}" ] || { echo "${CI_COMMIT_TAG} does not match ${crate}/Cargo.toml (${crate_version})" >&2; exit 1; }
+      done
+      for name in cosignerd registryd; do
+        image="docker.io/secondark/${name}"
+        buildah build --network=host -f "contrib/docker/${name}/Dockerfile" --tag "${image}:${version}" .
+        buildah push "${image}:${version}"
+        buildah tag "${image}:${version}" "${image}:latest"
+        buildah push "${image}:latest"
+        id=$(podman create "${image}:${version}")
+        podman cp "${id}:/usr/local/bin/${name}" "${name}-${version}-linux-x86_64"
+        podman rm "${id}"
+      done
+      sha256sum *-linux-x86_64 > SHA256SUMS
+  artifacts:
+    paths:
+      - "*-linux-x86_64"
+      - SHA256SUMS
+    expire_in: 1 day
+
+# Attaches the binaries from the images to a GitLab release, like bark's server releases.
+release-binaries:
+  stage: deploy
+  needs:
+    - publish-images
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/ && $CI_PROJECT_PATH == "ark-bitcoin/cosignerd"
+  script:
+    - |
+      set -eu
+      nix develop --command glab auth login --hostname gitlab.com --token "${GITLAB_RELEASE_TOKEN}"
+      nix develop --command glab release create "${CI_COMMIT_TAG}" *-linux-x86_64 SHA256SUMS \
+        --repo "${CI_PROJECT_PATH}" \
+        --use-package-registry \
+        --notes "Automated release ${CI_COMMIT_TAG} from GitLab CI"

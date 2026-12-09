@@ -63,6 +63,7 @@
 					]) ++ (with pkgs; [
 						pkg-config
 						just
+						glab
 
 						# registry tests start a temporary postgres
 						postgresql
