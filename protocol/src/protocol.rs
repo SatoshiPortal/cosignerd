@@ -39,6 +39,9 @@ pub struct CreateSession {
 	#[serde(default = "one")]
 	#[cfg_attr(feature = "utoipa", schema(minimum = 1, default = 1))]
 	pub nb_nonces: usize,
+	/// Request a portable commitment to this particular refresh attempt.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub refresh_v1: Option<crate::refresh::RefreshAttempt>,
 }
 
 fn one() -> usize {
@@ -54,6 +57,9 @@ pub struct SessionCreated {
 	/// `nb_nonces` MuSig2 public nonces. Nonce `i` signs `sigs[i]` of the cosign request.
 	#[cfg_attr(feature = "utoipa", schema(value_type = Vec<crate::openapi::PublicNonce>))]
 	pub nonces: Vec<PublicNonce>,
+	/// Present when the request included refresh_v1.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub refresh_v1: Option<crate::refresh::RefreshCommitment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

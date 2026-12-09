@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use snot_protocol::attestation::SnotOutputKeyAttestation;
 use snot_protocol::challenge::ChallengeResponse;
 use snot_protocol::crypto::Hex32;
+use snot_protocol::refresh::RefreshAttempt;
 use snot_protocol::protocol::{
 	CosignRequest, SessionCreated, SessionLimits, SessionStatus, StateName,
 };
@@ -215,14 +216,23 @@ impl Store {
 		nb_nonces: usize,
 		owner: PublicKey,
 	) -> Result<SessionCreated, StoreError> {
+		self.create_session_for_attempt(nb_nonces, owner, None)
+	}
+
+	pub fn create_session_for_attempt(
+		&self, nb_nonces: usize, owner: PublicKey, attempt: Option<RefreshAttempt>,
+	) -> Result<SessionCreated, StoreError> {
 		Session::check_nonce_count(nb_nonces, self.limits.max_nonces)?;
 		if self.sessions.lock().len() >= self.limits.max_sessions {
 			return Err(StoreError::Full);
 		}
 		let mut s = Session::new(nb_nonces, self.limits.max_nonces, owner)?;
+		let refresh_v1 = attempt.map(|a| s.refresh_commitment(a, &self.identity)).transpose()?;
 		// The caller gets the public nonces and the session keeps none: half the memory of a
 		// session that waits to sign.
-		let created = SessionCreated { session_pubkey: s.pubkey(), nonces: s.take_nonces()? };
+		let created = SessionCreated {
+			session_pubkey: s.pubkey(), nonces: s.take_nonces()?, refresh_v1,
+		};
 		let mut map = self.sessions.lock();
 		if map.len() >= self.limits.max_sessions {
 			return Err(StoreError::Full);

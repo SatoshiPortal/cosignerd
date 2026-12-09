@@ -16,6 +16,8 @@ use snot_cosignerd_client::apis::configuration::Configuration;
 use snot_cosignerd_client::apis::{identity_api, session_api, Error};
 use snot_cosignerd_client::coordinator::{CoordinatorAuth, MAX_ANSWER_BYTES};
 use snot_cosignerd_client::models::{CosignRequest, CreateSession, StateName};
+use snot_protocol::crypto::Hex32;
+use snot_protocol::refresh::{RefreshAttempt, RefreshCommitment};
 use snot_protocol::secp::Keypair;
 
 use snot_testing::TempPg;
@@ -79,9 +81,10 @@ async fn generated_client_signs_as_a_coordinator() {
 	let unlisted = session_api::limits(&config(&domain, Some(&stranger))).await.unwrap_err();
 	assert_eq!(status(unlisted), 403);
 
-	let created = session_api::create_session(&signed, Some(CreateSession { nb_nonces: 2 }))
+	let created = session_api::create_session(&signed, Some(CreateSession { nb_nonces: 2, refresh_v1: None }))
 		.await.unwrap();
 	assert_eq!(created.nonces.len(), 2);
+	assert!(created.refresh_v1.is_none());
 	let session = created.session_pubkey.to_string();
 	// Without a body the client sends `null`.
 	let one = session_api::create_session(&signed, None).await.unwrap();
@@ -180,4 +183,36 @@ async fn an_answer_too_large_is_not_read() {
 	);
 	let said = open(serve(endless).await).await;
 	assert!(said.contains("length limit exceeded"), "{}", said);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_session_binds_both_keys_to_the_attempt_and_nonce_order() {
+	let coordinator = Keypair::from_secret_bytes([5; 32]).unwrap();
+	let (_pg, store, domain) = cosigner(&coordinator).await;
+	let client = config(&domain, Some(&coordinator));
+	let attempt = RefreshAttempt { genesis_hash: Hex32([1; 32]), attempt_id: Hex32([2; 32]) };
+	let request = CreateSession { nb_nonces: 2, refresh_v1: Some(attempt) };
+	let first = session_api::create_session(&client, Some(request.clone())).await.unwrap();
+	let other = session_api::create_session(&client, Some(request)).await.unwrap();
+	let receipt = first.refresh_v1.unwrap();
+	let owner = coordinator.public_key();
+	let identity = store.identity_pubkey();
+	assert_eq!(receipt.nonce_digest, RefreshCommitment::nonce_digest(&first.nonces));
+	let mut reversed = first.nonces;
+	reversed.reverse();
+	assert_ne!(receipt.nonce_digest, RefreshCommitment::nonce_digest(&reversed));
+
+	assert!(receipt.verify(attempt, owner, identity, first.session_pubkey));
+	assert!(!receipt.verify(attempt, owner, identity, other.session_pubkey));
+	assert!(!receipt.verify(attempt, identity, owner, first.session_pubkey));
+	assert!(!receipt.verify(RefreshAttempt { genesis_hash: Hex32([4; 32]), ..attempt },
+		owner, identity, first.session_pubkey));
+	assert!(!receipt.verify(RefreshAttempt { attempt_id: Hex32([3; 32]), ..attempt },
+		owner, identity, first.session_pubkey));
+	let mut corrupt = receipt.clone();
+	corrupt.nonce_digest = RefreshCommitment::nonce_digest(&other.nonces);
+	assert!(!corrupt.verify(attempt, owner, identity, first.session_pubkey));
+	corrupt = receipt;
+	corrupt.session_signature = other.refresh_v1.unwrap().session_signature;
+	assert!(!corrupt.verify(attempt, owner, identity, first.session_pubkey));
 }
